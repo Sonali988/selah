@@ -1,0 +1,14 @@
+node_modules/
+dist/
+dist-electron/
+dist-server/
+data/app.db
+data/app.db-journal
+data/uploads/
+public/models/
+.env
+*.log
+.DS_Store
+python/.venv/
+python/__pycache__/
+*.pyc

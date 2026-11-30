@@ -1,0 +1,73 @@
+// Application data — offline-first SQLite
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Sermon {
+  id        String   @id @default(cuid())
+  title     String
+  speaker   String
+  date      DateTime
+  theme     String   @default("")
+  tags      String   @default("[]") // JSON array of strings
+  status    String   @default("DRAFT") // DRAFT | LIVE | ENDED | ARCHIVED
+  startedAt DateTime?
+  endedAt   DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  transcriptChunks    TranscriptChunk[]
+  scriptureReferences ScriptureReference[]
+  highlights          Highlight[]
+}
+
+model TranscriptChunk {
+  id        String   @id @default(cuid())
+  sermonId  String
+  timestamp DateTime @default(now())
+  text      String
+
+  sermon Sermon @relation(fields: [sermonId], references: [id], onDelete: Cascade)
+
+  @@index([sermonId, timestamp])
+}
+
+model ScriptureReference {
+  id         String   @id @default(cuid())
+  sermonId   String
+  reference  String
+  version    String   @default("KJV")
+  verseText  String   @default("")
+  confidence Float    @default(1)
+  source     String   @default("DETECTED") // DETECTED | MANUAL | SEMANTIC
+  createdAt  DateTime @default(now())
+
+  sermon Sermon @relation(fields: [sermonId], references: [id], onDelete: Cascade)
+
+  @@index([sermonId])
+}
+
+model Highlight {
+  id          String   @id @default(cuid())
+  sermonId    String
+  type        String // KEY_POINT | QUOTE | PRAYER_POINT
+  content     String
+  chunkId     String?
+  startOffset Int?
+  endOffset   Int?
+  createdAt   DateTime @default(now())
+
+  sermon Sermon @relation(fields: [sermonId], references: [id], onDelete: Cascade)
+
+  @@index([sermonId, type])
+}
+
+model AppSetting {
+  key   String @id
+  value String
+}

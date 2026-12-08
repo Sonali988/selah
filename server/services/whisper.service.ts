@@ -61,7 +61,16 @@ export class WhisperService extends EventEmitter {
 
     this.process = spawnPython({
       scriptRelative: "whisper_stream.py",
-      scriptArgs: ["--model", config.whisperModel, "--device-index", String(deviceIndex ?? -1)],
+      scriptArgs: [
+        "--model",
+        config.whisperModel,
+        "--device-index",
+        String(deviceIndex ?? -1),
+        "--window-seconds",
+        String(config.whisperWindowSeconds),
+        "--overlap-seconds",
+        String(config.whisperOverlapSeconds),
+      ],
     });
     this.wireProcess(this.process, sermonId);
   }

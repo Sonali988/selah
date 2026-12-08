@@ -298,7 +298,7 @@ export function LiveSermonPage() {
             {roomListening
               ? ` · ${transcribeStatusLine || "room mic…"}`
               : transcriptionRunning
-                ? " · server mic…"
+                ? " · server mic — a line about every 10 seconds"
                 : browserTranscribing || transcribeStatusLine
                   ? ` · ${transcribeStatusLine || "Working…"}`
                   : null}

@@ -29,7 +29,9 @@ export function SettingsPage() {
           <Form.Item label="Microphone device index (server Faster-Whisper only)">
             <InputNumber value={micDeviceIndex} onChange={(v) => setMicDeviceIndex(v ?? -1)} min={-1} max={32} />
             <Typography.Paragraph type="secondary" style={{ marginTop: 8 }}>
-              <code>-1</code> = default device. Requires server Python Whisper (not used for browser upload).
+              <code>-1</code> = default device. Server mic writes a line about every 10 seconds so
+              sentences stay intact (set <code>WHISPER_WINDOW_SECONDS</code> in <code>.env</code>). Not used for
+              browser upload.
             </Typography.Paragraph>
           </Form.Item>
         </Form>

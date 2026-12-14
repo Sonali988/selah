@@ -47,6 +47,9 @@ interface SermonState {
   clearError: () => void;
 }
 
+/** Sarvam's REST limit is 30 s; 10 s keeps lines close to what is being preached. */
+const CLOUD_CHUNK_MS = 10_000;
+
 async function ensureLiveSession(get: () => SermonState, set: (p: Partial<SermonState>) => void) {
   const id = get().activeSermon?.id;
   if (!id) throw new Error("Select a sermon session first");
@@ -157,50 +160,80 @@ export const useSermonStore = create<SermonState>((set, get) => ({
     await api.stopTranscription();
     set({ transcriptionRunning: false, error: null });
 
-    set({ browserTranscribing: true, browserTranscribeStatus: "Downloading speech model (once, needs internet)…" });
-    try {
+    const status = await api.transcriptionStatus().catch(() => null);
+    const useCloud = Boolean(status?.cloudSpeech);
+    let browserModelReady = false;
+
+    const warmBrowserModel = async () => {
+      if (browserModelReady) return;
+      set({ browserTranscribing: true, browserTranscribeStatus: "Downloading speech model (once, needs internet)…" });
       const { warmBrowserWhisperModel } = await import("@/transcription/browser-whisper");
-      await warmBrowserWhisperModel((status) => set({ browserTranscribeStatus: status }));
-    } catch (e) {
-      set({
-        browserTranscribing: false,
-        browserTranscribeStatus: "",
-        error: e instanceof Error ? e.message : "Could not load speech model",
-      });
-      return;
+      await warmBrowserWhisperModel((s) => set({ browserTranscribeStatus: s }));
+      browserModelReady = true;
+      set({ browserTranscribing: false });
+    };
+
+    if (!useCloud) {
+      try {
+        await warmBrowserModel();
+      } catch (e) {
+        set({
+          browserTranscribing: false,
+          browserTranscribeStatus: "",
+          error: e instanceof Error ? e.message : "Could not load speech model",
+        });
+        return;
+      }
     }
-    set({ browserTranscribing: false });
+
+    const listeningStatus = () =>
+      useCloud ? "Listening (Sarvam · Hindi + English)" : "Listening (browser Whisper · English only)";
+
+    const transcribeInBrowser = async (file: File, id: string, version: string) => {
+      await warmBrowserModel();
+      const { transcribeAudioBlobInBrowser } = await import("@/transcription/browser-whisper");
+      await transcribeAudioBlobInBrowser(file, async (text) => {
+        await api.addTranscriptChunk(id, text.trim(), version);
+        await get().refreshLivePanels();
+      });
+    };
 
     let chunkChain = Promise.resolve();
     const capture = getMicChunkCapture();
 
-    await capture.start((file) => {
-      chunkChain = chunkChain.then(async () => {
-        if (!get().browserRoomListening) return;
-        set({ browserTranscribing: true, browserTranscribeStatus: "Transcribing room audio…" });
-        try {
-          const { transcribeAudioBlobInBrowser } = await import("@/transcription/browser-whisper");
+    await capture.start(
+      (file, info) => {
+        chunkChain = chunkChain.then(async () => {
+          if (!get().browserRoomListening) return;
+          // Nothing but room noise: skip (saves cloud minutes and avoids hallucinated lines).
+          if (info.voicedRatio < 0.08) return;
+          set({ browserTranscribing: true, browserTranscribeStatus: "Transcribing…" });
           const version = normalizeBibleVersionForApi(get().bibleVersionForSession);
           const id = get().activeSermon!.id;
-          await transcribeAudioBlobInBrowser(file, async (text) => {
-            await api.addTranscriptChunk(id, text.trim(), version);
-            await get().refreshLivePanels();
-          });
-        } catch (e) {
-          set({ error: e instanceof Error ? e.message : "Room transcription failed" });
-        } finally {
-          set({ browserTranscribing: false });
-          if (get().browserRoomListening) {
-            set({ browserTranscribeStatus: "Listening — speak toward speakers" });
+          try {
+            if (useCloud) {
+              try {
+                const { chunk } = await api.transcribeChunk(id, file, version);
+                if (chunk) await get().refreshLivePanels();
+                return;
+              } catch (e) {
+                if (!(e instanceof ApiError && e.status === 503)) throw e;
+                set({ browserTranscribeStatus: "Cloud speech unavailable — using browser Whisper for this clip" });
+              }
+            }
+            await transcribeInBrowser(file, id, version);
+          } catch (e) {
+            set({ error: e instanceof Error ? e.message : "Room transcription failed" });
+          } finally {
+            set({ browserTranscribing: false });
+            if (get().browserRoomListening) set({ browserTranscribeStatus: listeningStatus() });
           }
-        }
-      });
-    });
+        });
+      },
+      useCloud ? CLOUD_CHUNK_MS : undefined
+    );
 
-    set({
-      browserRoomListening: true,
-      browserTranscribeStatus: "Listening — place laptop where it hears the PA",
-    });
+    set({ browserRoomListening: true, browserTranscribeStatus: listeningStatus() });
   },
 
   stopBrowserRoomListen: () => {

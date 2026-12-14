@@ -19,6 +19,7 @@
     "postinstall": "prisma generate",
     "typecheck": "tsc -p tsconfig.app.json --noEmit && tsc -p tsconfig.server.json --noEmit",
     "seed:bible-sample": "tsx scripts/seed-sample-bible.ts",
+    "import:kjv": "node scripts/import-kjv.mjs",
     "cache:whisper-model": "node scripts/cache-whisper-model.mjs"
   },
   "dependencies": {

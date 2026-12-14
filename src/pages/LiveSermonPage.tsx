@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { Alert, App, Button, Col, Input, Row, Select, Space, Tooltip, Typography, Upload } from "antd";
+import type { ScriptureSearchMatch } from "@shared/types";
+import { Alert, App, Button, Col, Collapse, Input, Row, Select, Space, Tooltip, Typography, Upload } from "antd";
 import { AudioOutlined, UploadOutlined } from "@ant-design/icons";
 import { Link, useSearchParams } from "react-router-dom";
 import { api } from "@/api/client";
@@ -11,6 +12,8 @@ import { LiveTranscriptPanel } from "@/components/live/LiveTranscriptPanel";
 import { HighlightsPanel } from "@/components/live/HighlightsPanel";
 import { ScriptureDetectionPanel } from "@/components/live/ScriptureDetectionPanel";
 import { FindScriptureBar } from "@/components/live/FindScriptureBar";
+import { VersesFoundPanel } from "@/components/live/VersesFoundPanel";
+import { useLiveVerseDetection } from "@/hooks/useLiveVerseDetection";
 
 export function LiveSermonPage() {
   const { message } = App.useApp();
@@ -19,9 +22,14 @@ export function LiveSermonPage() {
   const [sermonOptions, setSermonOptions] = useState<{ value: string; label: string }[]>([]);
   const [selectedId, setSelectedId] = useState<string | undefined>(sermonIdParam ?? undefined);
   const [finding, setFinding] = useState(false);
+  const [findMatches, setFindMatches] = useState<ScriptureSearchMatch[]>([]);
+  const [pinningKey, setPinningKey] = useState<string | null>(null);
+  const [searchedText, setSearchedText] = useState("");
   const [uploading, setUploading] = useState(false);
   const [manualLine, setManualLine] = useState("");
   const bibleVersion = useSettingsStore((s) => s.bibleVersion);
+  const hindiVersion = useSettingsStore((s) => s.hindiVersion);
+  const loadVersions = useSettingsStore((s) => s.loadVersions);
   const micDeviceIndex = useSettingsStore((s) => s.micDeviceIndex);
   const { health, refreshHealth } = useTranscriptionStore();
 
@@ -33,7 +41,6 @@ export function LiveSermonPage() {
     references,
     highlights,
     selectedText,
-    findResults,
     transcriptionRunning,
     browserTranscribing,
     browserTranscribeStatus,
@@ -49,8 +56,8 @@ export function LiveSermonPage() {
     browserRoomListening,
     setSelectedText,
     setBibleVersionForSession,
-    findScripture,
     addHighlight,
+    refreshLivePanels,
     pollLive,
     transcribeRecording,
     addManualTranscript,
@@ -65,10 +72,11 @@ export function LiveSermonPage() {
 
   useEffect(() => {
     void refreshHealth(true);
+    void loadVersions();
     void api.listSermons().then((list) => {
       setSermonOptions(list.map((s) => ({ value: s.id, label: `${s.title} — ${s.speaker}` })));
     });
-  }, [refreshHealth]);
+  }, [refreshHealth, loadVersions]);
 
   useEffect(() => {
     if (selectedId) void loadLiveData(selectedId);
@@ -109,7 +117,7 @@ export function LiveSermonPage() {
 
   const onStopRoomListen = () => {
     stopBrowserRoomListen();
-    message.info("Stopped listening");
+    message.info("Paused — click Listen (laptop mic) to resume");
   };
 
   const onStartMic = async () => {
@@ -152,10 +160,44 @@ export function LiveSermonPage() {
     message.info("Session ended");
   };
 
-  const onFind = async () => {
+  const onPin = async (match: { reference: string; version: string; text: string; confidence: number }) => {
+    if (!selectedId) return;
+    const key = `${match.version}|${match.reference}`;
+    setPinningKey(key);
+    try {
+      await api.pinScripture(selectedId, match);
+      await refreshLivePanels();
+      message.success(`Pinned ${match.reference}`);
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : "Could not pin that verse");
+    } finally {
+      setPinningKey(null);
+    }
+  };
+
+  const searchPhrase = async (text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    setSelectedText(trimmed);
+    setSearchedText(trimmed);
     setFinding(true);
     try {
-      await findScripture(bibleVersion);
+      const result = await api.suggestScripture(trimmed, { version: bibleVersion, hindiVersion, mode: "find" });
+      const byRef = new Map<string, ScriptureSearchMatch>();
+      for (const clause of result.suggestions) {
+        for (const match of clause.matches) {
+          const prev = byRef.get(match.reference);
+          if (!prev || match.confidence > prev.confidence) byRef.set(match.reference, match);
+        }
+      }
+      setFindMatches(
+        [...byRef.values()]
+          .sort((a, b) => Number(b.matchType === "reference") - Number(a.matchType === "reference") || b.confidence - a.confidence)
+          .slice(0, 5)
+      );
+      if (!result.bibleAvailable) message.warning(`No Bible file found for ${bibleVersion} or ${hindiVersion}`);
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : "Could not search that line");
     } finally {
       setFinding(false);
     }
@@ -175,6 +217,8 @@ export function LiveSermonPage() {
     browserRoomListening || browserTranscribing ? browserTranscribeStatus || "Working…" : "";
 
   const roomListening = browserRoomListening;
+  const pinnedKeys = references.map((r) => `${r.version}|${r.reference}`);
+  const verses = useLiveVerseDetection(transcript, bibleVersion, hindiVersion);
 
   return (
     <div style={{ padding: 8 }}>
@@ -187,20 +231,18 @@ export function LiveSermonPage() {
           type="info"
           showIcon
           style={{ marginBottom: 12 }}
-          message="Laptop in the room"
+          message="Listening during the sermon"
           description={
             <ol style={{ marginBottom: 0, paddingLeft: 20 }}>
               <li>
-                Open the lid and sit where the <strong>built-in mic</strong> can hear the speakers (not too far back).
+                <strong>Start server mic</strong> for the aux / USB feed, or <strong>Listen (laptop mic)</strong> for
+                the built-in mic. With a Sarvam key both understand Hindi, English and a mix.
               </li>
+              <li>A line appears about every 10 seconds; verses show under the line and in Verses found.</li>
               <li>
-                Click <strong>Listen (laptop mic)</strong> and allow the microphone.
+                <strong>Pause</strong> during worship and announcements, then resume. Silent stretches are skipped
+                automatically, so they are not billed.
               </li>
-              <li>
-                <strong>Before service:</strong> run <code>npm run cache:whisper-model</code> at home (uses{" "}
-                <strong>base.en</strong> for better words; ~150MB once).
-              </li>
-              <li>Transcript updates about every 25–60 seconds; longer slices capture fuller sentences.</li>
             </ol>
           }
         />
@@ -255,9 +297,11 @@ export function LiveSermonPage() {
           End Session
         </Button>
         {roomListening ? (
-          <Button type="primary" danger onClick={onStopRoomListen}>
-            Stop listening
-          </Button>
+          <Tooltip title="Stop listening during worship or announcements; click Listen again to resume">
+            <Button type="primary" danger onClick={onStopRoomListen}>
+              Pause listening
+            </Button>
+          </Tooltip>
         ) : (
           <Tooltip title="Built-in mic hears the room — no mixer needed">
             <Button
@@ -271,7 +315,11 @@ export function LiveSermonPage() {
           </Tooltip>
         )}
         {transcriptionRunning ? (
-          <Button onClick={() => void stopTranscription()}>Stop server mic</Button>
+          <Tooltip title="Stop listening during worship or announcements; click Start server mic again to resume">
+            <Button danger onClick={() => void stopTranscription()}>
+              Pause server mic
+            </Button>
+          </Tooltip>
         ) : serverMicReady && !roomListening ? (
           <Tooltip title={micDisabledReason || "Server Faster-Whisper"}>
             <Button onClick={() => void onStartMic()} disabled={!selectedId || !isLive}>
@@ -334,23 +382,63 @@ export function LiveSermonPage() {
       ) : null}
 
       <Row gutter={[12, 12]} style={{ marginBottom: 12 }}>
-        <Col xs={24} lg={8}>
-          <LiveTranscriptPanel chunks={transcript} interimText={transcribeStatusLine} onTextSelect={setSelectedText} />
+        <Col xs={24} lg={15}>
+          <LiveTranscriptPanel
+            chunks={transcript}
+            interimText={transcribeStatusLine}
+            byChunk={verses.byChunk}
+            pendingLocalId={verses.pendingLocalId}
+            aiBusy={verses.aiBusy}
+            aiAvailable={verses.aiAvailable}
+            noBible={verses.noBible}
+            bibleVersion={bibleVersion}
+            pinnedKeys={pinnedKeys}
+            pinningKey={pinningKey}
+            selectedText={selectedText}
+            onSelect={setSelectedText}
+            onFind={(text) => void searchPhrase(text)}
+            onPin={onPin}
+          />
         </Col>
-        <Col xs={24} lg={8}>
-          <HighlightsPanel highlights={highlights} />
-        </Col>
-        <Col xs={24} lg={8}>
-          <ScriptureDetectionPanel references={references} />
+        <Col xs={24} lg={9}>
+          <Space direction="vertical" size={12} style={{ width: "100%" }}>
+            <FindScriptureBar
+              selectedText={selectedText}
+              searchedText={searchedText}
+              matches={findMatches}
+              pinnedKeys={pinnedKeys}
+              pinningKey={pinningKey}
+              loading={finding}
+              onSelect={setSelectedText}
+              onFind={(text) => void searchPhrase(text)}
+              onPin={onPin}
+              onAddHighlight={(t) => void addHighlight(t)}
+            />
+            <VersesFoundPanel
+              found={verses.found}
+              aiError={verses.aiError}
+              pinnedKeys={pinnedKeys}
+              pinningKey={pinningKey}
+              onPin={onPin}
+            />
+          </Space>
         </Col>
       </Row>
 
-      <FindScriptureBar
-        selectedText={selectedText}
-        results={findResults}
-        onFind={onFind}
-        onAddHighlight={(t) => void addHighlight(t)}
-        loading={finding || loading}
+      <Collapse
+        size="small"
+        items={[
+          {
+            key: "pinned",
+            label: `Pinned scripture (${references.length})`,
+            children: <ScriptureDetectionPanel references={references} />,
+          },
+          {
+            key: "highlights",
+            label: `Highlights (${highlights.length})`,
+            children: <HighlightsPanel highlights={highlights} />,
+          },
+        ]}
       />
     </div>
   );

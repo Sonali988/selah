@@ -29,8 +29,10 @@ model Sermon {
 model TranscriptChunk {
   id        String   @id @default(cuid())
   sermonId  String
-  timestamp DateTime @default(now())
-  text      String
+  timestamp   DateTime @default(now())
+  text        String
+  language    String? // en | hi, from the speech model
+  translation String? // English for Hindi lines
 
   sermon Sermon @relation(fields: [sermonId], references: [id], onDelete: Cascade)
 

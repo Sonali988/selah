@@ -5,6 +5,9 @@ export interface TranscriptChunkDto {
   sermonId: string;
   timestamp: string;
   text: string;
+  /** English translation when the line was spoken in Hindi. */
+  translation?: string | null;
+  language?: string | null;
 }
 
 export interface SermonDto {
@@ -55,6 +58,8 @@ export interface VerseResult {
   version: BibleVersionCode;
   text: string;
   book?: string;
+  /** 1–66 in Protestant order; pairs the same verse across translations. */
+  bookNumber?: number;
   chapter?: number;
   verse?: number;
 }
@@ -64,13 +69,32 @@ export interface ScriptureSearchMatch {
   version: BibleVersionCode;
   text: string;
   confidence: number;
-  matchType: "exact" | "fts" | "semantic" | "reference";
+  matchType: "exact" | "fts" | "semantic" | "reference" | "ai";
+  /** Same verse in the Hindi Bible (or English, when the primary is Hindi). */
+  secondary?: { version: BibleVersionCode; text: string };
 }
 
 export interface FindScriptureResponse {
   exactMatch: ScriptureSearchMatch | null;
   similarMatch: ScriptureSearchMatch | null;
   candidates: ScriptureSearchMatch[];
+}
+
+export interface ScriptureClauseSuggestion {
+  clause: string;
+  matches: ScriptureSearchMatch[];
+}
+
+export interface ScriptureSuggestResponse {
+  bibleAvailable: boolean;
+  suggestions: ScriptureClauseSuggestion[];
+}
+
+export interface AiDetectResponse {
+  /** False when no GEMINI_API_KEY is configured. */
+  available: boolean;
+  results: { lineId: string; match: ScriptureSearchMatch }[];
+  error?: string;
 }
 
 export interface ArchiveFilters {
@@ -89,4 +113,7 @@ export interface WhisperTranscriptEvent {
   type: "partial" | "final";
   text: string;
   timestamp: string;
+  language?: string;
+  translation?: string;
+  provider?: "sarvam" | "whisper";
 }

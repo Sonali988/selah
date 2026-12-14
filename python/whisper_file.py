@@ -10,10 +10,11 @@ import sys
 from datetime import datetime, timezone
 
 
-def emit(text: str) -> None:
+def emit(text: str, language: str) -> None:
     payload = {
         "type": "final",
         "text": text.strip(),
+        "language": language,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
     print(json.dumps(payload), flush=True)
@@ -22,8 +23,10 @@ def emit(text: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="base.en")
+    parser.add_argument("--language", default="auto", help="auto | en | hi")
     parser.add_argument("audio_path")
     args = parser.parse_args()
+    language = "en" if args.model.endswith(".en") else args.language.lower()
 
     try:
         from faster_whisper import WhisperModel
@@ -32,11 +35,16 @@ def main() -> None:
         sys.exit(1)
 
     model = WhisperModel(args.model, device="cpu", compute_type="int8")
-    segments, _info = model.transcribe(args.audio_path, vad_filter=True)
+    segments, info = model.transcribe(
+        args.audio_path,
+        vad_filter=True,
+        language=None if language not in ("en", "hi") else language,
+    )
+    detected = str(getattr(info, "language", "") or language)
 
     for segment in segments:
         if segment.text.strip():
-            emit(segment.text)
+            emit(segment.text, detected)
 
 
 if __name__ == "__main__":

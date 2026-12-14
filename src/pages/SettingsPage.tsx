@@ -4,8 +4,17 @@ import { useSettingsStore } from "@/stores/settingsStore";
 import { useTranscriptionStore } from "@/stores/transcriptionStore";
 
 export function SettingsPage() {
-  const { bibleVersion, micDeviceIndex, versions, loadVersions, setBibleVersion, setMicDeviceIndex } =
-    useSettingsStore();
+  const {
+    bibleVersion,
+    hindiVersion,
+    micDeviceIndex,
+    versions,
+    loadVersions,
+    setBibleVersion,
+    setHindiVersion,
+    setMicDeviceIndex,
+  } = useSettingsStore();
+  const versionOptions = versions.map((v) => ({ value: v, label: v }));
   const { health, loading, refreshHealth } = useTranscriptionStore();
 
   useEffect(() => {
@@ -17,13 +26,18 @@ export function SettingsPage() {
     <div style={{ margin: 8, maxWidth: 720 }}>
       <Card title="Settings" style={{ marginBottom: 16 }}>
         <Form layout="vertical">
-          <Form.Item label="Default Bible version">
+          <Form.Item label="English Bible (searched first)">
             <Select
               value={bibleVersion}
               onChange={setBibleVersion}
-              options={
-                versions.length ? versions.map((v) => ({ value: v, label: v })) : [{ value: "KJV", label: "KJV" }]
-              }
+              options={versionOptions.length ? versionOptions : [{ value: "NKJV", label: "NKJV" }]}
+            />
+          </Form.Item>
+          <Form.Item label="Hindi Bible (for Hindi speech, shown beside English)">
+            <Select
+              value={hindiVersion}
+              onChange={setHindiVersion}
+              options={versionOptions.length ? versionOptions : [{ value: "BSIOV", label: "BSIOV" }]}
             />
           </Form.Item>
           <Form.Item label="Microphone device index (server Faster-Whisper only)">

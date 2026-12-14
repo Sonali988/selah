@@ -107,6 +107,38 @@ sermonsRouter.get("/:id/references", async (req, res, next) => {
   }
 });
 
+sermonsRouter.post("/:id/references", async (req, res, next) => {
+  try {
+    const sermonId = req.params.id!;
+    const { reference, version, verseText, confidence } = req.body as {
+      reference?: string;
+      version?: string;
+      verseText?: string;
+      confidence?: number;
+    };
+    if (!reference?.trim()) {
+      res.status(400).json({ error: "reference required" });
+      return;
+    }
+    const before = await container.references.listBySermon(sermonId);
+    const saved = await container.references.create(sermonId, {
+      reference: reference.trim(),
+      version,
+      verseText,
+      confidence,
+      source: "SEMANTIC",
+    });
+    const already = before.some((r) => r.reference === saved.reference && r.version === saved.version);
+    if (!already) {
+      const note = saved.verseText ? `${saved.reference} — ${saved.verseText}` : saved.reference;
+      await container.highlights.create(sermonId, "QUOTE", note);
+    }
+    res.status(already ? 200 : 201).json(saved);
+  } catch (e) {
+    next(e);
+  }
+});
+
 sermonsRouter.get("/:id/highlights", async (req, res, next) => {
   try {
     const list = await container.highlights.listBySermon(req.params.id!);

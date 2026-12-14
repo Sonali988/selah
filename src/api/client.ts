@@ -2,6 +2,8 @@ import type {
   ArchiveFilters,
   CreateSermonInput,
   FindScriptureResponse,
+  ScriptureSuggestResponse,
+  AiDetectResponse,
   HighlightDto,
   HighlightType,
   ScriptureReferenceDto,
@@ -79,6 +81,19 @@ export const api = {
     }),
 
   getReferences: (id: string) => request<ScriptureReferenceDto[]>(`/sermons/${id}/references`),
+  pinScripture: (
+    id: string,
+    match: { reference: string; version?: string; text?: string; confidence?: number }
+  ) =>
+    request<ScriptureReferenceDto>(`/sermons/${id}/references`, {
+      method: "POST",
+      body: JSON.stringify({
+        reference: match.reference,
+        version: match.version,
+        verseText: match.text,
+        confidence: match.confidence,
+      }),
+    }),
   getHighlights: (id: string) => request<HighlightDto[]>(`/sermons/${id}/highlights`),
   addHighlight: (
     id: string,
@@ -105,6 +120,22 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ text, version }),
     }),
+  aiDetectScripture: (
+    lines: { id: string; text: string; isNew: boolean }[],
+    options: { version?: string; hindiVersion?: string } = {}
+  ) =>
+    request<AiDetectResponse>("/scripture/ai-detect", {
+      method: "POST",
+      body: JSON.stringify({ lines, ...options }),
+    }),
+  suggestScripture: (
+    text: string,
+    options: { version?: string; hindiVersion?: string; mode?: "live" | "find" } = {}
+  ) =>
+    request<ScriptureSuggestResponse>("/scripture/suggest", {
+      method: "POST",
+      body: JSON.stringify({ text, ...options }),
+    }),
 
   searchArchive: (filters: ArchiveFilters) => {
     const params = new URLSearchParams();
@@ -129,7 +160,32 @@ export const api = {
       blockedByPolicy?: boolean;
       clientTranscriptionAvailable?: boolean;
       lastLog?: string;
+      cloudSpeech?: boolean;
+      speechProvider?: "sarvam" | "whisper";
+      aiScripture?: boolean;
     }>("/transcription/status"),
+  /** Laptop-mic clip → Sarvam on the server. Throws ApiError 503 when cloud speech is unavailable. */
+  transcribeChunk: async (sermonId: string, file: File, version?: string) => {
+    const form = new FormData();
+    form.append("sermonId", sermonId);
+    if (version) form.append("version", version);
+    form.append("audio", file);
+    const res = await fetch(`${API_BASE}/transcription/chunk`, { method: "POST", body: form });
+    const body = await res.text();
+    if (!res.ok) {
+      const payload = parseApiErrorBody(body);
+      const msg =
+        typeof payload === "object" && payload !== null && "error" in payload
+          ? String((payload as { error: string }).error)
+          : body || res.statusText;
+      throw new ApiError(msg, res.status, payload);
+    }
+    return parseJsonResponse<{ chunk: TranscriptChunkDto | null; provider: string }>(
+      body,
+      res.status,
+      "/transcription/chunk"
+    );
+  },
   transcriptionHealth: (force?: boolean) =>
     request<TranscriptionHealthDto>(`/transcription/health${force ? "?force=1" : ""}`),
   transcribeAudioFile: async (sermonId: string, file: File) => {

@@ -29,7 +29,7 @@ export interface ParsedReference {
   verseEnd?: number;
 }
 
-type VerseRow = { book: string; chapter: number; verse: number; text: string };
+type VerseRow = { book: string; bookNumber?: number | null; chapter: number; verse: number; text: string };
 
 type SchemaKind = "flat_verses" | "book_verse";
 
@@ -119,6 +119,49 @@ export class BibleRepository {
     return this.detectSchema(db, version.toUpperCase());
   }
 
+  private chapterIndex = new Map<string, Map<string, { name: string; chapters: Map<number, number> }>>();
+
+  /** book name (lowercase) → max verse for each chapter. Empty when that Bible file is missing. */
+  chapterIndexFor(version: BibleVersionCode): Map<string, { name: string; chapters: Map<number, number> }> {
+    const key = version.toUpperCase();
+    const cached = this.chapterIndex.get(key);
+    if (cached) return cached;
+
+    const empty = new Map<string, { name: string; chapters: Map<number, number> }>();
+    const db = this.getDb(version);
+    if (!db) {
+      this.chapterIndex.set(key, empty);
+      return empty;
+    }
+
+    const rows =
+      this.schema(db, version) === "flat_verses"
+        ? (db.prepare(`SELECT book, chapter, MAX(verse) AS maxVerse FROM verses GROUP BY book, chapter`).all() as {
+            book: string;
+            chapter: number;
+            maxVerse: number;
+          }[])
+        : (db
+            .prepare(
+              `SELECT b.name AS book, v.chapter AS chapter, MAX(v.verse) AS maxVerse
+               FROM verse v INNER JOIN book b ON b.id = v.book_id
+               GROUP BY b.name, v.chapter`
+            )
+            .all() as { book: string; chapter: number; maxVerse: number }[]);
+
+    for (const row of rows) {
+      const bookKey = row.book.toLowerCase();
+      let entry = empty.get(bookKey);
+      if (!entry) {
+        entry = { name: row.book, chapters: new Map() };
+        empty.set(bookKey, entry);
+      }
+      entry.chapters.set(Number(row.chapter), Number(row.maxVerse));
+    }
+    this.chapterIndex.set(key, empty);
+    return empty;
+  }
+
   parseReference(input: string): ParsedReference | null {
     const cleaned = input.trim().replace(/\s+/g, " ");
     const match =
@@ -144,19 +187,30 @@ export class BibleRepository {
     if (!db) return [];
 
     const endVerse = parsed.verseEnd ?? parsed.verseStart;
-    const bookPattern = `%${parsed.book}%`;
+    const flat = this.schema(db, version) === "flat_verses";
+    const bookCol = flat ? "book" : "b.name";
+    const chapterCol = flat ? "chapter" : "v.chapter";
+    const verseCol = flat ? "verse" : "v.verse";
 
-    return this.mapRows(
-      version,
-      this.queryVerses(db, version, {
-        whereSql:
-          this.schema(db, version) === "flat_verses"
-            ? `book LIKE ? AND chapter = ? AND verse BETWEEN ? AND ?`
-            : `b.name LIKE ? AND v.chapter = ? AND v.verse BETWEEN ? AND ?`,
-        params: [bookPattern, parsed.chapter, parsed.verseStart, endVerse],
-        orderBy: "verse",
-      })
-    );
+    // Exact name first so "John" does not also pull in 1–3 John.
+    for (const [op, pattern] of [
+      ["=", parsed.book],
+      ["LIKE", `${parsed.book}%`],
+      ["LIKE", `%${parsed.book}%`],
+    ] as const) {
+      const rows = this.queryVerses(db, version, {
+        whereSql: `lower(${bookCol}) ${op} lower(?) AND ${chapterCol} = ? AND ${verseCol} BETWEEN ? AND ?`,
+        params: [pattern, parsed.chapter, parsed.verseStart, endVerse],
+        orderBy: flat ? "verse" : undefined,
+      });
+      if (!rows.length) continue;
+      const firstBook = rows[0]!.book;
+      return this.mapRows(
+        version,
+        rows.filter((r) => r.book === firstBook)
+      );
+    }
+    return [];
   }
 
   searchByText(version: BibleVersionCode, query: string, limit = 20): VerseResult[] {
@@ -237,7 +291,7 @@ export class BibleRepository {
     const kind = this.schema(db, version);
 
     if (kind === "flat_verses") {
-      let sql = `SELECT book, chapter, verse, text FROM verses`;
+      let sql = `SELECT book, book_order AS bookNumber, chapter, verse, text FROM verses`;
       const params = [...(opts.params ?? [])];
       if (opts.whereSql) {
         sql += ` WHERE ${opts.whereSql}`;
@@ -248,7 +302,8 @@ export class BibleRepository {
       return db.prepare(sql).all(...params) as VerseRow[];
     }
 
-    let sql = `SELECT b.name AS book, v.chapter AS chapter, v.verse AS verse, v.text AS text
+    let sql = `SELECT b.name AS book, b.book_reference_id AS bookNumber, v.chapter AS chapter, v.verse AS verse,
+                      v.text AS text
                FROM verse v
                INNER JOIN book b ON b.id = v.book_id`;
     const params = [...(opts.params ?? [])];
@@ -267,8 +322,9 @@ export class BibleRepository {
     return rows.map((r) => ({
       reference: `${r.book} ${r.chapter}:${r.verse}`,
       version,
-      text: r.text,
+      text: String(r.text ?? "").replace(/\s+/g, " ").trim(),
       book: r.book,
+      bookNumber: r.bookNumber ?? undefined,
       chapter: r.chapter,
       verse: r.verse,
     }));

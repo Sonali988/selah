@@ -1,24 +1,38 @@
 #!/usr/bin/env python3
 """
-Stream microphone audio through faster-whisper.
-Emits newline-delimited JSON: { "type": "partial"|"final", "text": "...", "timestamp": "..." }
+Stream microphone audio to Sarvam (cloud) or faster-whisper (local).
+Emits newline-delimited JSON:
+  { "type": "final", "text": "...", "language": "en"|"hi", "translation": "...",
+    "provider": "sarvam"|"whisper", "timestamp": "..." }
+translation is set only for local Whisper on Hindi windows (Sarvam codemix output
+is searched as-is).
 
-Each line is a multi-second window (default 10s), not a 1–2s shard. A short
-overlap is kept so words on the boundary are not cut off, then stripped if the
-next window repeats them.
+Each line is a multi-second window (default 10s), not a 1–2s shard.
+Sarvam: the window is cut at the quietest moment near its end and silence is
+trimmed before upload (billing is per second of audio).
+Whisper: a short overlap is kept so boundary words survive, then de-duplicated.
+If Sarvam fails (no internet, quota), that window falls back to local Whisper.
 """
 from __future__ import annotations
 
 import av_compat  # noqa: F401  # before faster_whisper (PyAV 19+)
 
 import argparse
+import io
 import json
+import os
 import queue
 import re
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
+import uuid
+import wave
 from datetime import datetime, timezone
+
+SARVAM_STT_URL = "https://api.sarvam.ai/speech-to-text"
 
 SAMPLE_RATE = 16000
 
@@ -26,6 +40,10 @@ SAMPLE_RATE = 16000
 INITIAL_PROMPT = (
     "Spoken English sermon. Heavenly Father, Jesus Christ, Holy Spirit, "
     "Scripture, victory, transformation, heart, Amen."
+)
+BILINGUAL_PROMPT = (
+    "Sermon in English and Hindi. Jesus Christ, यीशु मसीह, परमेश्वर, पवित्र आत्मा, "
+    "Holy Spirit, बाइबल, वचन, Scripture, Amen, आमीन."
 )
 
 # Common Whisper silence hallucinations. Real sermon phrases are not in this list.
@@ -39,17 +57,24 @@ HALLUCINATION_PHRASES = (
 )
 
 
-def emit(event_type: str, text: str) -> None:
+def emit(event_type: str, text: str, language: str = "", translation: str = "", provider: str = "") -> None:
     payload = {
         "type": event_type,
         "text": text.strip(),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+    if language:
+        payload["language"] = language
+    if translation:
+        payload["translation"] = translation.strip()
+    if provider:
+        payload["provider"] = provider
+    # ASCII escapes: a Windows pipe defaults to cp1252 and would choke on Devanagari.
     print(json.dumps(payload), flush=True)
 
 
 def normalize_words(text: str) -> list[str]:
-    return re.findall(r"[a-z0-9']+", text.lower())
+    return re.findall(r"\w+", text.lower())
 
 
 def is_junk(text: str) -> bool:
@@ -61,7 +86,7 @@ def is_junk(text: str) -> bool:
     words = re.findall(r"[A-Za-z']+", t)
     if len(words) >= 5 and all(len(w) == 1 for w in words):
         return True
-    letters = re.sub(r"[^A-Za-z]", "", t)
+    letters = [ch for ch in t if ch.isalpha()]
     if len(letters) < 2:
         return True
     low = t.lower()
@@ -117,21 +142,150 @@ def strip_repeated_prefix(previous: str, current: str) -> str:
     return " ".join(tokens[idx:]).strip()
 
 
+def wav_bytes(audio) -> bytes:
+    import numpy as np
+
+    pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SAMPLE_RATE)
+        w.writeframes(pcm)
+    return out.getvalue()
+
+
+def sarvam_transcribe(audio, api_key: str, model: str, mode: str, language_code: str, keyterms: list[str]) -> tuple[str, str]:
+    boundary = uuid.uuid4().hex
+    fields = {"model": model, "mode": mode, "language_code": language_code}
+    if keyterms:
+        fields["keyterms"] = json.dumps(keyterms, ensure_ascii=False)
+
+    body = io.BytesIO()
+    for name, value in fields.items():
+        body.write(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n".encode())
+        body.write(value.encode("utf-8"))
+        body.write(b"\r\n")
+    body.write(
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"window.wav\"\r\n"
+        "Content-Type: audio/wav\r\n\r\n".encode()
+    )
+    body.write(wav_bytes(audio))
+    body.write(f"\r\n--{boundary}--\r\n".encode())
+
+    req = urllib.request.Request(
+        SARVAM_STT_URL,
+        data=body.getvalue(),
+        method="POST",
+        headers={
+            "api-subscription-key": api_key,
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25) as res:
+            payload = json.loads(res.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:300]
+        raise RuntimeError(f"Sarvam HTTP {e.code}: {detail}") from e
+    text = re.sub(r"\s+", " ", str(payload.get("transcript") or "")).strip()
+    code = str(payload.get("language_code") or "")
+    return text, code.split("-")[0].lower() if code else ""
+
+
+def speech_only(audio, vad_fn):
+    """Concatenate the voiced parts of a window; None when there is (almost) no speech."""
+    import numpy as np
+
+    if vad_fn is None:
+        rms = float(np.sqrt(np.mean(np.square(audio)))) if len(audio) else 0.0
+        return audio if rms >= 0.003 else None
+    spans = vad_fn(audio)
+    voiced = sum(s["end"] - s["start"] for s in spans)
+    if voiced < SAMPLE_RATE * 0.8:
+        return None
+    pad = int(SAMPLE_RATE * 0.15)
+    parts = [audio[max(0, s["start"] - pad) : min(len(audio), s["end"] + pad)] for s in spans]
+    return np.concatenate(parts)
+
+
+def quietest_cut(audio, search_seconds: float = 3.0) -> int:
+    """Index of the quietest 250 ms in the last few seconds, so words are not split."""
+    import numpy as np
+
+    frame = int(SAMPLE_RATE * 0.25)
+    hop = int(SAMPLE_RATE * 0.05)
+    start = max(0, len(audio) - int(SAMPLE_RATE * search_seconds))
+    best_i, best_e = len(audio), float("inf")
+    for i in range(start, len(audio) - frame, hop):
+        e = float(np.mean(np.square(audio[i : i + frame])))
+        if e < best_e:
+            best_i, best_e = i + frame // 2, e
+    return best_i
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="base.en")
     parser.add_argument("--device-index", type=int, default=-1)
     parser.add_argument("--window-seconds", type=float, default=10.0)
     parser.add_argument("--overlap-seconds", type=float, default=2.0)
+    parser.add_argument("--language", default="auto", help="auto | en | hi")
+    parser.add_argument("--no-translate", action="store_true", help="skip the English pass for Hindi")
+    parser.add_argument("--provider", default="whisper", help="sarvam | whisper")
+    parser.add_argument("--sarvam-model", default="saaras:v4")
+    parser.add_argument("--sarvam-mode", default="codemix")
+    parser.add_argument("--sarvam-language", default="unknown")
+    parser.add_argument("--keyterms", default="[]", help="JSON list of words to bias Sarvam toward")
     args = parser.parse_args()
 
+    sarvam_key = os.environ.get("SARVAM_API_KEY", "").strip()
+    use_sarvam = args.provider.lower() == "sarvam" and bool(sarvam_key)
+    if args.provider.lower() == "sarvam" and not sarvam_key:
+        sys.stderr.write("SARVAM_API_KEY not visible to Python; using local Whisper.\n")
+    try:
+        keyterms = [str(k) for k in json.loads(args.keyterms)][:50]
+    except ValueError:
+        keyterms = []
+
+    # English-only checkpoints cannot hear Hindi.
+    language = "en" if args.model.endswith(".en") else args.language.lower()
+    if language not in ("auto", "en", "hi"):
+        language = "auto"
+
     window_seconds = min(30.0, max(6.0, args.window_seconds))
-    overlap_seconds = min(window_seconds / 2, max(0.0, args.overlap_seconds))
+    # Sarvam cuts at a pause instead, so no audio is billed twice.
+    overlap_seconds = 0.0 if use_sarvam else min(window_seconds / 2, max(0.0, args.overlap_seconds))
 
     try:
         import numpy as np
         import sounddevice as sd
-        from faster_whisper import WhisperModel
+    except ImportError as e:
+        sys.stderr.write(f"Missing dependency: {e}\nRun: pip install -r python/requirements.txt\n")
+        sys.exit(1)
+
+    vad_fn = None
+    try:
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+        vad_options = VadOptions(min_silence_duration_ms=400, speech_pad_ms=100)
+        vad_fn = lambda a: get_speech_timestamps(a, vad_options)  # noqa: E731
+    except Exception as ex:  # older faster-whisper or blocked onnxruntime
+        sys.stderr.write(f"VAD unavailable ({ex}); using a loudness check for silence.\n")
+
+    whisper_model = None
+
+    def get_whisper():
+        nonlocal whisper_model
+        if whisper_model is None:
+            from faster_whisper import WhisperModel
+
+            whisper_model = WhisperModel(args.model, device="cpu", compute_type="int8")
+        return whisper_model
+
+    try:
+        if not use_sarvam:
+            get_whisper()
     except ImportError as e:
         err = str(e)
         sys.stderr.write(f"Missing dependency: {err}\n")
@@ -146,7 +300,6 @@ def main() -> None:
             sys.stderr.write("Run: pip install -r python/requirements.txt\n")
         sys.exit(1)
 
-    model = WhisperModel(args.model, device="cpu", compute_type="int8")
     audio_q: queue.Queue = queue.Queue()
     device = args.device_index if args.device_index >= 0 else None
     window_samples = int(SAMPLE_RATE * window_seconds)
@@ -168,16 +321,14 @@ def main() -> None:
 
     buffer: list = []
     previous_text = ""
+    previous_translation = ""
     stop = threading.Event()
 
-    def transcribe_window(audio: np.ndarray) -> str:
-        prompt = INITIAL_PROMPT
-        if previous_text:
-            prompt = f"{INITIAL_PROMPT} {previous_text[-180:]}"
-        segments, _info = model.transcribe(
+    def decode(audio: np.ndarray, task: str, lang: str | None, prompt: str) -> tuple[str, str]:
+        segments, info = get_whisper().transcribe(
             audio,
-            language="en",
-            task="transcribe",
+            language=lang,
+            task=task,
             vad_filter=True,
             beam_size=5,
             temperature=0.0,
@@ -192,14 +343,38 @@ def main() -> None:
             if piece:
                 parts.append(piece)
         text = re.sub(r"\s+", " ", " ".join(parts)).strip()
+        return text, str(getattr(info, "language", "") or lang or "")
+
+    def transcribe_window(audio: np.ndarray) -> tuple[str, str, str]:
+        base = INITIAL_PROMPT if language == "en" else BILINGUAL_PROMPT
+        prompt = f"{base} {previous_text[-180:]}" if previous_text else base
+        text, detected = decode(audio, "transcribe", None if language == "auto" else language, prompt)
         if previous_text:
             text = strip_repeated_prefix(previous_text, text)
         if not text or is_junk(text):
-            return ""
-        return text
+            return "", "", ""
+
+        translation = ""
+        if detected == "hi" and not args.no_translate:
+            translation, _ = decode(audio, "translate", "hi", INITIAL_PROMPT)
+            if previous_translation:
+                translation = strip_repeated_prefix(previous_translation, translation)
+            if is_junk(translation):
+                translation = ""
+        return text, detected, translation
+
+    sarvam_failures = 0
+
+    def transcribe_sarvam(audio: np.ndarray) -> tuple[str, str]:
+        text, detected = sarvam_transcribe(
+            audio, sarvam_key, args.sarvam_model, args.sarvam_mode, args.sarvam_language, keyterms
+        )
+        if previous_text:
+            text = strip_repeated_prefix(previous_text, text)
+        return ("", "") if not text or is_junk(text) else (text, detected)
 
     def worker():
-        nonlocal previous_text
+        nonlocal previous_text, previous_translation, sarvam_failures
         while not stop.is_set():
             try:
                 block = audio_q.get(timeout=0.5)
@@ -208,16 +383,37 @@ def main() -> None:
                 if total < window_samples:
                     continue
                 audio = np.concatenate(buffer, axis=0).flatten()
-                if overlap_samples > 0 and len(audio) > overlap_samples:
-                    tail = audio[-overlap_samples:].reshape(-1, 1)
-                    buffer.clear()
-                    buffer.append(tail)
+                buffer.clear()
+                if use_sarvam:
+                    cut = quietest_cut(audio)
+                    if cut < len(audio):
+                        buffer.append(audio[cut:].reshape(-1, 1))
+                    audio = audio[:cut]
+                elif overlap_samples > 0 and len(audio) > overlap_samples:
+                    buffer.append(audio[-overlap_samples:].reshape(-1, 1))
+
+                voiced = speech_only(audio, vad_fn)
+                if voiced is None:
+                    continue
+
+                text, detected, translation, provider = "", "", "", "whisper"
+                if use_sarvam:
+                    try:
+                        text, detected = transcribe_sarvam(voiced)
+                        provider = "sarvam"
+                        if sarvam_failures:
+                            sys.stderr.write("Sarvam reachable again.\n")
+                        sarvam_failures = 0
+                    except Exception as ex:
+                        sarvam_failures += 1
+                        sys.stderr.write(f"Sarvam failed ({ex}); local Whisper for this window.\n")
+                        text, detected, translation = transcribe_window(voiced)
                 else:
-                    buffer.clear()
-                text = transcribe_window(audio)
+                    text, detected, translation = transcribe_window(audio)
                 if text:
-                    emit("final", text)
+                    emit("final", text, detected, translation, provider)
                     previous_text = text
+                    previous_translation = translation
             except queue.Empty:
                 continue
             except Exception as ex:
@@ -226,8 +422,10 @@ def main() -> None:
     t = threading.Thread(target=worker, daemon=True)
     stream.start()
     t.start()
+    engine = f"sarvam {args.sarvam_model}/{args.sarvam_mode}" if use_sarvam else f"whisper {args.model}"
     sys.stderr.write(
-        f"server mic window={window_seconds:.0f}s overlap={overlap_seconds:.0f}s model={args.model}\n"
+        f"server mic window={window_seconds:.0f}s overlap={overlap_seconds:.0f}s engine={engine}"
+        f" language={language}\n"
     )
 
     try:

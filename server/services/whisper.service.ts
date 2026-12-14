@@ -3,6 +3,7 @@ import { ChildProcess } from "child_process";
 import { config } from "../config";
 import type { WhisperTranscriptEvent } from "../../shared/types";
 import { getEffectiveTranscriptionMode, spawnPython, toWslPath } from "./python-runner";
+import { languageCodeForSarvam, SERMON_KEYTERMS } from "./sarvam.service";
 
 export class WhisperService extends EventEmitter {
   private process: ChildProcess | null = null;
@@ -70,6 +71,18 @@ export class WhisperService extends EventEmitter {
         String(config.whisperWindowSeconds),
         "--overlap-seconds",
         String(config.whisperOverlapSeconds),
+        "--language",
+        config.whisperLanguage,
+        "--provider",
+        config.speechProvider,
+        "--sarvam-model",
+        config.sarvamModel,
+        "--sarvam-mode",
+        config.sarvamMode,
+        "--sarvam-language",
+        languageCodeForSarvam(),
+        "--keyterms",
+        JSON.stringify(SERMON_KEYTERMS),
       ],
     });
     this.wireProcess(this.process, sermonId);
@@ -97,7 +110,7 @@ export class WhisperService extends EventEmitter {
       getEffectiveTranscriptionMode() === "wsl" ? toWslPath(audioPath) : audioPath;
     this.process = spawnPython({
       scriptRelative: "whisper_file.py",
-      scriptArgs: ["--model", config.whisperModel, audioArg],
+      scriptArgs: ["--model", config.whisperModel, "--language", config.whisperLanguage, audioArg],
     });
     this.wireProcess(this.process, sermonId);
   }

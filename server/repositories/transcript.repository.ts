@@ -1,22 +1,38 @@
 import { prisma } from "../db/prisma";
 import type { TranscriptChunkDto } from "../../shared/types";
 
-function toDto(chunk: { id: string; sermonId: string; timestamp: Date; text: string }): TranscriptChunkDto {
+function toDto(chunk: {
+  id: string;
+  sermonId: string;
+  timestamp: Date;
+  text: string;
+  translation?: string | null;
+  language?: string | null;
+}): TranscriptChunkDto {
   return {
     id: chunk.id,
     sermonId: chunk.sermonId,
     timestamp: chunk.timestamp.toISOString(),
     text: chunk.text,
+    translation: chunk.translation ?? null,
+    language: chunk.language ?? null,
   };
 }
 
 export class TranscriptRepository {
-  async append(sermonId: string, text: string, timestamp?: Date): Promise<TranscriptChunkDto> {
+  async append(
+    sermonId: string,
+    text: string,
+    timestamp?: Date,
+    extra?: { language?: string; translation?: string }
+  ): Promise<TranscriptChunkDto> {
     const chunk = await prisma.transcriptChunk.create({
       data: {
         sermonId,
         text,
         timestamp: timestamp ?? new Date(),
+        language: extra?.language || null,
+        translation: extra?.translation?.trim() || null,
       },
     });
     return toDto(chunk);

@@ -6,6 +6,7 @@ import { BibleRepository } from "./repositories/bible.repository";
 import { ReferenceDetectionService } from "./services/reference-detection.service";
 import { SemanticSearchService } from "./services/semantic-search.service";
 import { ScriptureSearchService } from "./services/scripture-search.service";
+import { AiScriptureService } from "./services/ai-scripture.service";
 import { SermonSessionService } from "./services/sermon-session.service";
 import { ExportService } from "./services/export.service";
 import { WhisperService } from "./services/whisper.service";
@@ -17,6 +18,7 @@ const references = new ScriptureReferenceRepository();
 const highlights = new HighlightRepository();
 const detection = new ReferenceDetectionService(bibleRepo);
 const semantic = new SemanticSearchService(bibleRepo);
+const scriptureSearch = new ScriptureSearchService(bibleRepo, semantic, detection);
 
 export const container = {
   sermons,
@@ -26,7 +28,8 @@ export const container = {
   bible: bibleRepo,
   detection,
   semantic,
-  scriptureSearch: new ScriptureSearchService(bibleRepo, semantic),
+  scriptureSearch,
+  aiScripture: new AiScriptureService(scriptureSearch, detection),
   session: new SermonSessionService(sermons, transcripts, references, detection, bibleRepo, highlights),
   export: new ExportService(transcripts, highlights, references),
   whisper: new WhisperService(),

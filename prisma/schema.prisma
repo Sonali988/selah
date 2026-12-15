@@ -1,6 +1,8 @@
 // Application data — offline-first SQLite
 generator client {
-  provider = "prisma-client-js"
+  provider      = "prisma-client-js"
+  // darwin targets let the Mac build cover both Intel and Apple-chip Macs.
+  binaryTargets = ["native", "darwin", "darwin-arm64"]
 }
 
 datasource db {

@@ -1,7 +1,126 @@
-import { useEffect } from "react";
-import { Alert, Button, Card, Form, InputNumber, Select, Typography } from "antd";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { Alert, Button, Card, Form, Input, InputNumber, Select, Space, Tag, Typography, message } from "antd";
+import type { ApiKeyStatus, ApiKeysStatus } from "@shared/types";
+import { api } from "@/api/client";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useTranscriptionStore } from "@/stores/transcriptionStore";
+
+function KeyField({
+  label,
+  help,
+  status,
+  saving,
+  onSave,
+}: {
+  label: string;
+  help: ReactNode;
+  status?: ApiKeyStatus;
+  saving: boolean;
+  onSave: (value: string) => void;
+}) {
+  const [value, setValue] = useState("");
+  return (
+    <Form.Item
+      label={
+        <Space>
+          {label}
+          {status?.set ? <Tag color="green">Saved · ends {status.last4}</Tag> : <Tag>Not set</Tag>}
+        </Space>
+      }
+      extra={help}
+    >
+      <Space.Compact style={{ width: "100%" }}>
+        <Input.Password
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          placeholder={status?.set ? "Paste a new key to replace it" : "Paste key"}
+          autoComplete="off"
+        />
+        <Button
+          type="primary"
+          disabled={!value.trim()}
+          loading={saving}
+          onClick={() => {
+            onSave(value);
+            setValue("");
+          }}
+        >
+          Save
+        </Button>
+        {status?.set && (
+          <Button danger disabled={saving} onClick={() => onSave("")}>
+            Remove
+          </Button>
+        )}
+      </Space.Compact>
+    </Form.Item>
+  );
+}
+
+function ApiKeysCard() {
+  const [keys, setKeys] = useState<ApiKeysStatus | null>(null);
+  const [saving, setSaving] = useState<"sarvam" | "gemini" | null>(null);
+
+  useEffect(() => {
+    void api.apiKeys().then(setKeys).catch(() => setKeys(null));
+  }, []);
+
+  const save = useCallback(async (which: "sarvam" | "gemini", value: string) => {
+    setSaving(which);
+    try {
+      const next = await api.saveApiKeys(which === "sarvam" ? { sarvamApiKey: value } : { geminiApiKey: value });
+      setKeys(next);
+      message.success(value ? "Key saved" : "Key removed");
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : "Could not save the key");
+    } finally {
+      setSaving(null);
+    }
+  }, []);
+
+  return (
+    <Card title="Speech and AI keys" style={{ marginBottom: 16 }}>
+      <Form layout="vertical">
+        <KeyField
+          label="Sarvam (Hindi + English speech)"
+          status={keys?.sarvam}
+          saving={saving === "sarvam"}
+          onSave={(v) => void save("sarvam", v)}
+          help={
+            <>
+              From <a href="https://dashboard.sarvam.ai" target="_blank" rel="noreferrer">dashboard.sarvam.ai</a>.
+              Without it, Listen uses English-only speech on this computer.
+            </>
+          }
+        />
+        <KeyField
+          label="Gemini (AI verse finder)"
+          status={keys?.gemini}
+          saving={saving === "gemini"}
+          onSave={(v) => void save("gemini", v)}
+          help={
+            <>
+              From{" "}
+              <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">
+                aistudio.google.com/apikey
+              </a>
+              . Finds paraphrased and misheard verses.
+            </>
+          }
+        />
+      </Form>
+      {keys && (
+        <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
+          To add another Bible, put its <code>.sqlite</code> file in{" "}
+          <Typography.Text code copyable>
+            {keys.bibleFolder}
+          </Typography.Text>{" "}
+          and restart the app.
+        </Typography.Paragraph>
+      )}
+    </Card>
+  );
+}
 
 export function SettingsPage() {
   const {
@@ -24,6 +143,7 @@ export function SettingsPage() {
 
   return (
     <div style={{ margin: 8, maxWidth: 720 }}>
+      <ApiKeysCard />
       <Card title="Settings" style={{ marginBottom: 16 }}>
         <Form layout="vertical">
           <Form.Item label="English Bible (searched first)">

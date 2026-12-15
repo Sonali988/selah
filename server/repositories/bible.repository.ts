@@ -1,7 +1,7 @@
 import fs from "fs";
 import path from "path";
-import { DatabaseSync } from "node:sqlite";
 import { config } from "../config";
+import { openReadonly, type ReadonlyDb as DatabaseSync } from "../db/sqlite";
 import type { BibleVersionCode, VerseResult } from "../../shared/types";
 
 const BOOK_ALIASES: Record<string, string> = {
@@ -37,40 +37,31 @@ export class BibleRepository {
   private connections = new Map<string, DatabaseSync>();
   private schemaCache = new Map<string, SchemaKind>();
 
+  /** Bible files across the bundled folder and the user's own folder. */
+  private bibleFiles(): string[] {
+    return config.bibleDataDirs.flatMap((dir) =>
+      fs.existsSync(dir)
+        ? fs
+            .readdirSync(dir)
+            .filter((f) => f.endsWith(".sqlite") || f.endsWith(".db"))
+            .map((f) => path.join(dir, f))
+        : []
+    );
+  }
+
   listVersions(): BibleVersionCode[] {
-    if (!fs.existsSync(config.bibleDataDir)) return [];
-    return fs
-      .readdirSync(config.bibleDataDir)
-      .filter((f) => (f.endsWith(".sqlite") || f.endsWith(".db")) && !SKIP_FILES.has(f.toLowerCase()))
-      .map((f) => path.basename(f, path.extname(f)).toUpperCase())
-      .filter((v) => {
-        const db = this.getDb(v as BibleVersionCode);
-        return db !== null;
-      });
+    const versions = this.bibleFiles()
+      .filter((f) => !SKIP_FILES.has(path.basename(f).toLowerCase()))
+      .map((f) => path.basename(f, path.extname(f)).toUpperCase());
+    return [...new Set(versions)].filter((v) => this.getDb(v as BibleVersionCode) !== null);
   }
 
   resolveDbPath(version: BibleVersionCode): string | null {
-    const candidates = [
-      path.join(config.bibleDataDir, `${version.toLowerCase()}.sqlite`),
-      path.join(config.bibleDataDir, `${version}.sqlite`),
-      path.join(config.bibleDataDir, `${version.toLowerCase()}.db`),
-    ];
-
-    if (!fs.existsSync(config.bibleDataDir)) return null;
-    const files = fs.readdirSync(config.bibleDataDir);
     const versionLower = version.toLowerCase();
-    for (const f of files) {
-      if (!f.endsWith(".sqlite") && !f.endsWith(".db")) continue;
-      const base = path.basename(f, path.extname(f)).toLowerCase();
-      if (base === versionLower || base.startsWith(`${versionLower} `)) {
-        candidates.unshift(path.join(config.bibleDataDir, f));
-      }
-    }
-
-    for (const p of candidates) {
-      if (fs.existsSync(p)) return p;
-    }
-    return null;
+    const files = this.bibleFiles();
+    const exact = files.find((f) => path.basename(f, path.extname(f)).toLowerCase() === versionLower);
+    if (exact) return exact;
+    return files.find((f) => path.basename(f, path.extname(f)).toLowerCase().startsWith(`${versionLower} `)) ?? null;
   }
 
   getDb(version: BibleVersionCode): DatabaseSync | null {
@@ -82,7 +73,7 @@ export class BibleRepository {
     if (!dbPath) return null;
 
     try {
-      const db = new DatabaseSync(dbPath, { readOnly: true });
+      const db = openReadonly(dbPath);
       this.detectSchema(db, key);
       this.connections.set(key, db);
       return db;

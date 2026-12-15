@@ -1,4 +1,5 @@
 import type {
+  ApiKeysStatus,
   ArchiveFilters,
   CreateSermonInput,
   FindScriptureResponse,
@@ -14,7 +15,8 @@ import type {
 } from "@shared/types";
 import { ApiError, parseApiErrorBody } from "./errors";
 
-const API_BASE = import.meta.env.VITE_API_URL ?? "http://127.0.0.1:3847/api";
+const API_BASE =
+  window.sermonAssistant?.apiBase ?? import.meta.env.VITE_API_URL ?? "http://127.0.0.1:3847/api";
 
 export function liveEventsUrl(sermonId: string, version?: string, hindiVersion?: string): string {
   const q = new URLSearchParams();
@@ -224,4 +226,8 @@ export const api = {
 
   exportUrl: (sermonId: string, format: "pdf" | "docx" | "markdown") =>
     `${API_BASE}/export/${sermonId}/${format}`,
+
+  apiKeys: () => request<ApiKeysStatus>("/settings/keys"),
+  saveApiKeys: (keys: { sarvamApiKey?: string; geminiApiKey?: string }) =>
+    request<ApiKeysStatus>("/settings/keys", { method: "PUT", body: JSON.stringify(keys) }),
 };

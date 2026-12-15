@@ -1,10 +1,15 @@
 import fs from "fs";
 import path from "path";
 
-const root = path.resolve(__dirname, "..");
+// tsx runs from server/; the compiled build runs from dist-server/server/.
+const parent = path.resolve(__dirname, "..");
+const root = path.basename(parent) === "dist-server" ? path.dirname(parent) : parent;
+
+/** The installed app sets this to the user's app-data folder. */
+const dataHome = path.resolve(process.env.SELAH_DATA_DIR ?? path.join(root, "data"));
 
 // Values already set in the real environment win over .env.
-const envFile = path.join(root, ".env");
+const envFile = path.resolve(process.env.SELAH_ENV_FILE ?? path.join(root, ".env"));
 if (fs.existsSync(envFile)) {
   try {
     process.loadEnvFile(envFile);
@@ -19,10 +24,19 @@ function clampNumber(raw: string | undefined, fallback: number, min: number, max
   return Math.min(max, Math.max(min, n));
 }
 
+const bibleDataDir = path.resolve(process.env.BIBLE_DATA_DIR ?? path.join(root, "data", "bibles"));
+/** Where people drop extra Bible files; the installed app keeps this outside the read-only install folder. */
+const userBibleDir = process.env.EXTRA_BIBLE_DIR ? path.resolve(process.env.EXTRA_BIBLE_DIR) : bibleDataDir;
+
 export const config = {
+  envFile,
   port: Number(process.env.PORT ?? 3847),
-  databaseUrl: process.env.DATABASE_URL ?? `file:${path.join(root, "data", "app.db")}`,
-  bibleDataDir: path.resolve(process.env.BIBLE_DATA_DIR ?? path.join(root, "data", "bibles")),
+  /** Unset = all interfaces. The installed app pins this to 127.0.0.1. */
+  host: process.env.HOST || undefined,
+  databaseUrl: process.env.DATABASE_URL ?? `file:${path.join(dataHome, "app.db")}`,
+  bibleDataDir,
+  userBibleDir,
+  bibleDataDirs: [...new Set([userBibleDir, bibleDataDir])],
   defaultBibleVersion: (process.env.DEFAULT_BIBLE_VERSION ?? "NKJV").toUpperCase(),
   /** Hindi translation used for Devanagari speech and shown beside English matches. */
   hindiBibleVersion: (process.env.HINDI_BIBLE_VERSION ?? "BSIOV").toUpperCase(),
@@ -50,6 +64,8 @@ export const config = {
   speechProvider: (
     process.env.SPEECH_PROVIDER ?? (process.env.SARVAM_API_KEY?.trim() ? "sarvam" : "whisper")
   ).toLowerCase() as "sarvam" | "whisper",
+  /** When SPEECH_PROVIDER is not set, saving a Sarvam key in Settings switches the provider. */
+  speechProviderPinned: Boolean(process.env.SPEECH_PROVIDER),
   geminiApiKey: process.env.GEMINI_API_KEY?.trim() ?? "",
   /** Flash-Lite answers in ~1–2 s; full Flash is more accurate but often 10 s+ under load. */
   geminiModel: process.env.GEMINI_MODEL ?? "gemini-flash-lite-latest",
@@ -58,7 +74,7 @@ export const config = {
   /** Gemini thinking level (minimal | low | medium | high); lower is faster. Empty = model default. */
   geminiThinking: process.env.GEMINI_THINKING ?? "low",
   autosaveIntervalMs: 5000,
-  embeddingsCacheFile: path.join(root, "data", "embeddings-cache.json"),
+  embeddingsCacheFile: path.join(dataHome, "embeddings-cache.json"),
   pythonDir: path.join(root, "python"),
-  uploadDir: path.join(root, "data", "uploads"),
+  uploadDir: path.join(dataHome, "uploads"),
 };

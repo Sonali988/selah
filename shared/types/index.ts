@@ -97,6 +97,19 @@ export interface AiDetectResponse {
   error?: string;
 }
 
+export interface ApiKeyStatus {
+  set: boolean;
+  /** Last 4 characters, so people can tell which key is saved without exposing it. */
+  last4?: string;
+}
+
+export interface ApiKeysStatus {
+  sarvam: ApiKeyStatus;
+  gemini: ApiKeyStatus;
+  /** Folder where extra Bible .sqlite files can be added. */
+  bibleFolder: string;
+}
+
 export interface ArchiveFilters {
   speaker?: string;
   dateFrom?: string;

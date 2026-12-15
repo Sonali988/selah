@@ -5,6 +5,7 @@ import { scriptureRouter } from "./routes/scripture.routes";
 import { archiveRouter } from "./routes/archive.routes";
 import { exportRouter } from "./routes/export.routes";
 import { transcriptionRouter } from "./routes/transcription.routes";
+import { settingsRouter } from "./routes/settings.routes";
 
 export function createApp() {
   const app = express();
@@ -20,6 +21,7 @@ export function createApp() {
   app.use("/api/archive", archiveRouter);
   app.use("/api/export", exportRouter);
   app.use("/api/transcription", transcriptionRouter);
+  app.use("/api/settings", settingsRouter);
 
   app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     console.error(err);

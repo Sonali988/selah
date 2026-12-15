@@ -1,3 +1,5 @@
+import fs from "fs";
+import path from "path";
 import { config } from "../config";
 import {
   runPythonCheckForMode,
@@ -69,6 +71,19 @@ export async function evaluateTranscriptionHealth(force = false): Promise<Transc
   if (lastHealth && !force) return lastHealth;
 
   const configured = config.transcriptionMode;
+
+  if (!fs.existsSync(path.join(config.pythonDir, "check_deps.py"))) {
+    lastHealth = {
+      ready: false,
+      configuredMode: configured,
+      activeMode: configured,
+      autoWslFallback: false,
+      blockedByPolicy: false,
+      message: "Server mic is not part of this installed version. Use Listen (laptop mic) in Live.",
+      clientTranscriptionAvailable: true,
+    };
+    return lastHealth;
+  }
   let autoWsl = false;
 
   const primary = await runPythonCheckForMode(configured);

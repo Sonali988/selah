@@ -29,6 +29,51 @@ scriptureRouter.get("/search", (req, res, next) => {
   }
 });
 
+scriptureRouter.post("/suggest", (req, res, next) => {
+  try {
+    const { text, version, hindiVersion, mode } = req.body as {
+      text?: string;
+      version?: string;
+      hindiVersion?: string;
+      mode?: "live" | "find";
+    };
+    const result = container.scriptureSearch.suggestFromTranscript(String(text ?? ""), {
+      version,
+      hindiVersion,
+      mode: mode === "find" ? "find" : "live",
+    });
+    res.json(result);
+  } catch (e) {
+    next(e);
+  }
+});
+
+scriptureRouter.post("/ai-detect", async (req, res, next) => {
+  try {
+    const { lines, version, hindiVersion } = req.body as {
+      lines?: { id: string; text: string; isNew?: boolean }[];
+      version?: string;
+      hindiVersion?: string;
+    };
+    const result = await container.aiScripture.detect(
+      (lines ?? []).map((l) => ({ id: String(l.id), text: String(l.text ?? ""), isNew: Boolean(l.isNew) })),
+      { version, hindiVersion }
+    );
+    res.json(result);
+  } catch (e) {
+    next(e);
+  }
+});
+
+scriptureRouter.post("/ai-find", async (req, res, next) => {
+  try {
+    const { text, version, hindiVersion } = req.body as { text?: string; version?: string; hindiVersion?: string };
+    res.json(await container.aiScripture.find(String(text ?? ""), { version, hindiVersion }));
+  } catch (e) {
+    next(e);
+  }
+});
+
 scriptureRouter.post("/find", async (req, res, next) => {
   try {
     const { text, version } = req.body as { text: string; version?: string };

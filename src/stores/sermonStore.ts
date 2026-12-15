@@ -38,6 +38,8 @@ interface SermonState {
   startBrowserRoomListen: () => Promise<void>;
   stopBrowserRoomListen: () => void;
   setSelectedText: (text: string) => void;
+  /** A line pushed by the server before the next poll. */
+  upsertChunk: (chunk: TranscriptChunkDto) => void;
   findScripture: (version?: string) => Promise<void>;
   addHighlight: (type: "KEY_POINT" | "QUOTE" | "PRAYER_POINT") => Promise<void>;
   pollLive: () => Promise<void>;
@@ -47,8 +49,9 @@ interface SermonState {
   clearError: () => void;
 }
 
-/** Sarvam's REST limit is 30 s; 10 s keeps lines close to what is being preached. */
-const CLOUD_CHUNK_MS = 10_000;
+/** Cloud clips end at the first pause after 4 s (8 s at most) so lines follow the preacher closely. */
+const CLOUD_CLIP_MIN_MS = 4_000;
+const CLOUD_CLIP_MAX_MS = 8_000;
 
 async function ensureLiveSession(get: () => SermonState, set: (p: Partial<SermonState>) => void) {
   const id = get().activeSermon?.id;
@@ -230,7 +233,8 @@ export const useSermonStore = create<SermonState>((set, get) => ({
           }
         });
       },
-      useCloud ? CLOUD_CHUNK_MS : undefined
+      useCloud ? CLOUD_CLIP_MAX_MS : undefined,
+      useCloud ? { pauseAfterMs: CLOUD_CLIP_MIN_MS } : {}
     );
 
     set({ browserRoomListening: true, browserTranscribeStatus: listeningStatus() });
@@ -242,6 +246,13 @@ export const useSermonStore = create<SermonState>((set, get) => ({
   },
 
   setSelectedText: (text) => set({ selectedText: text }),
+
+  upsertChunk: (chunk) => {
+    if (get().activeSermon?.id !== chunk.sermonId) return;
+    const transcript = get().transcript;
+    if (transcript.some((c) => c.id === chunk.id)) return;
+    set({ transcript: [...transcript, chunk].sort((a, b) => a.timestamp.localeCompare(b.timestamp)) });
+  },
 
   findScripture: async (version) => {
     const text = get().selectedText.trim();

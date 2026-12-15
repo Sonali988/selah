@@ -16,6 +16,13 @@ import { ApiError, parseApiErrorBody } from "./errors";
 
 const API_BASE = import.meta.env.VITE_API_URL ?? "http://127.0.0.1:3847/api";
 
+export function liveEventsUrl(sermonId: string, version?: string, hindiVersion?: string): string {
+  const q = new URLSearchParams();
+  if (version) q.set("version", version);
+  if (hindiVersion) q.set("hindiVersion", hindiVersion);
+  return `${API_BASE}/sermons/${sermonId}/live-events?${q.toString()}`;
+}
+
 export interface TranscriptionHealthDto {
   ready: boolean;
   configuredMode: string;
@@ -119,6 +126,15 @@ export const api = {
     request<FindScriptureResponse>("/scripture/find", {
       method: "POST",
       body: JSON.stringify({ text, version }),
+    }),
+  liveVerses: (sermonId: string) =>
+    request<{ local: Record<string, ScriptureSearchMatch[]>; ai: Record<string, ScriptureSearchMatch[]> }>(
+      `/sermons/${sermonId}/live-verses`
+    ),
+  aiFindScripture: (text: string, options: { version?: string; hindiVersion?: string } = {}) =>
+    request<{ available: boolean; results: ScriptureSearchMatch[]; error?: string }>("/scripture/ai-find", {
+      method: "POST",
+      body: JSON.stringify({ text, ...options }),
     }),
   aiDetectScripture: (
     lines: { id: string; text: string; isNew: boolean }[],

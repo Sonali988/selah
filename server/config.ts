@@ -38,6 +38,10 @@ export const config = {
   whisperWindowSeconds: clampNumber(process.env.WHISPER_WINDOW_SECONDS, 10, 6, 30),
   /** Seconds from the previous window kept so boundary words are not cut off. */
   whisperOverlapSeconds: clampNumber(process.env.WHISPER_OVERLAP_SECONDS, 2, 0, 8),
+  /** Cloud speech: a clip goes out at the first pause after this many seconds… */
+  liveClipMinSeconds: clampNumber(process.env.LIVE_CLIP_MIN_SECONDS, 4, 2, 10),
+  /** …and never later than this (Sarvam REST accepts up to 30 s). */
+  liveClipMaxSeconds: clampNumber(process.env.LIVE_CLIP_MAX_SECONDS, 8, 4, 25),
   sarvamApiKey: process.env.SARVAM_API_KEY?.trim() ?? "",
   sarvamModel: process.env.SARVAM_MODEL ?? "saaras:v4",
   /** codemix keeps English words in English and Hindi words in Devanagari. */

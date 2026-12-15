@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ScriptureSearchMatch, TranscriptChunkDto } from "@shared/types";
-import { api } from "@/api/client";
+import { api, liveEventsUrl } from "@/api/client";
 
 export interface FoundVerse {
   match: ScriptureSearchMatch;
@@ -8,10 +8,10 @@ export interface FoundVerse {
   timestamp: string;
 }
 
-/** How many earlier lines go to the AI as context for the new ones. */
-const AI_CONTEXT_LINES = 6;
-/** On opening a sermon that already has lines, only the last few are sent to the AI. */
-const AI_BACKFILL_LINES = 3;
+type LiveEvent =
+  | { type: "line"; chunk: TranscriptChunkDto; matches: ScriptureSearchMatch[] }
+  | { type: "verses"; lineId: string; matches: ScriptureSearchMatch[] }
+  | { type: "ai"; busy: boolean; error?: string | null };
 
 export function lineText(chunk: TranscriptChunkDto): string {
   return chunk.translation ? `${chunk.text}\n${chunk.translation}` : chunk.text;
@@ -44,13 +44,15 @@ function mergeMatches(lists: ScriptureSearchMatch[][]): ScriptureSearchMatch[] {
 }
 
 /**
- * Finds verses for every live transcript line: instant word/reference matching per line, plus the
- * AI verse finder (Gemini) over a rolling window for paraphrases and misheard citations.
+ * Verses for every live transcript line. The server pushes each new line with its instant matches,
+ * then AI matches a moment later; lines saved before this page opened are matched on request.
  */
 export function useLiveVerseDetection(
+  sermonId: string | undefined,
   chunks: TranscriptChunkDto[],
   bibleVersion: string,
-  hindiVersion: string
+  hindiVersion: string,
+  onPushedLine: (chunk: TranscriptChunkDto) => void
 ) {
   const [localByChunk, setLocalByChunk] = useState<Record<string, ScriptureSearchMatch[]>>({});
   const [aiByChunk, setAiByChunk] = useState<Record<string, ScriptureSearchMatch[]>>({});
@@ -59,13 +61,13 @@ export function useLiveVerseDetection(
   const [aiAvailable, setAiAvailable] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const [noBible, setNoBible] = useState(false);
-  const [aiTick, setAiTick] = useState(0);
+  const [connected, setConnected] = useState(false);
 
   const localDone = useRef(new Set<string>());
-  const aiDone = useRef<Set<string> | null>(null);
-  const aiInFlight = useRef(false);
   const chunksRef = useRef(chunks);
   chunksRef.current = chunks;
+  const onPushedLineRef = useRef(onPushedLine);
+  onPushedLineRef.current = onPushedLine;
   const signature = chunks.map((c) => `${c.id}\t${lineText(c)}`).join("\n");
 
   useEffect(() => {
@@ -75,89 +77,85 @@ export function useLiveVerseDetection(
       .catch(() => setAiAvailable(false));
   }, []);
 
+  // Live push from the server, plus whatever it already found for this sermon.
   useEffect(() => {
     localDone.current = new Set();
-    aiDone.current = null;
     setLocalByChunk({});
     setAiByChunk({});
-  }, [bibleVersion, hindiVersion]);
+    if (!sermonId) return;
 
-  // Instant matching, one request per new line.
+    let closed = false;
+    void api
+      .liveVerses(sermonId)
+      .then((snap) => {
+        if (closed) return;
+        for (const id of Object.keys(snap.local)) localDone.current.add(id);
+        setLocalByChunk((prev) => ({ ...snap.local, ...prev }));
+        setAiByChunk((prev) => ({ ...snap.ai, ...prev }));
+      })
+      .catch(() => undefined);
+
+    const source = new EventSource(liveEventsUrl(sermonId, bibleVersion, hindiVersion));
+    source.onopen = () => setConnected(true);
+    source.onerror = () => setConnected(false);
+    source.onmessage = (msg) => {
+      const event = JSON.parse(msg.data as string) as LiveEvent;
+      if (event.type === "line") {
+        localDone.current.add(event.chunk.id);
+        setLocalByChunk((prev) => ({ ...prev, [event.chunk.id]: event.matches }));
+        onPushedLineRef.current(event.chunk);
+      } else if (event.type === "verses") {
+        setAiByChunk((prev) => ({ ...prev, [event.lineId]: [...(prev[event.lineId] ?? []), ...event.matches] }));
+      } else {
+        setAiBusy(event.busy);
+        if (!event.busy) setAiError(event.error ?? null);
+      }
+    };
+    return () => {
+      closed = true;
+      source.close();
+      setConnected(false);
+    };
+  }, [sermonId, bibleVersion, hindiVersion]);
+
+  // Lines the server did not push (saved before this page opened): instant matching on request.
   useEffect(() => {
     let cancelled = false;
-    const missing = chunksRef.current.filter((c) => c.text.trim() && !localDone.current.has(c.id));
-    if (!missing.length) return;
-
-    void (async () => {
-      for (const chunk of missing) {
-        if (cancelled) return;
-        setPendingLocalId(chunk.id);
-        try {
-          const result = await api.suggestScripture(lineText(chunk), {
-            version: bibleVersion,
-            hindiVersion,
-            mode: "live",
-          });
-          if (cancelled) return;
-          localDone.current.add(chunk.id);
-          if (!result.bibleAvailable) {
-            setNoBible(true);
-            for (const rest of missing) localDone.current.add(rest.id);
-            break;
+    const timer = setTimeout(() => {
+      const missing = chunksRef.current.filter((c) => c.text.trim() && !localDone.current.has(c.id));
+      if (!missing.length) return;
+      void (async () => {
+        for (const chunk of missing) {
+          if (cancelled || localDone.current.has(chunk.id)) continue;
+          setPendingLocalId(chunk.id);
+          try {
+            const result = await api.suggestScripture(lineText(chunk), {
+              version: bibleVersion,
+              hindiVersion,
+              mode: "live",
+            });
+            if (cancelled) return;
+            localDone.current.add(chunk.id);
+            if (!result.bibleAvailable) {
+              setNoBible(true);
+              for (const rest of missing) localDone.current.add(rest.id);
+              break;
+            }
+            setNoBible(false);
+            setLocalByChunk((prev) => ({ ...prev, [chunk.id]: result.suggestions.flatMap((s) => s.matches) }));
+          } catch {
+            if (!cancelled) localDone.current.add(chunk.id);
           }
-          setNoBible(false);
-          setLocalByChunk((prev) => ({ ...prev, [chunk.id]: result.suggestions.flatMap((s) => s.matches) }));
-        } catch {
-          if (!cancelled) localDone.current.add(chunk.id);
         }
-      }
-      if (!cancelled) setPendingLocalId(null);
-    })();
+        if (!cancelled) setPendingLocalId(null);
+      })();
+    }, 400);
 
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
   }, [signature, bibleVersion, hindiVersion]);
-
-  // AI finder: one request at a time over the newest lines, with earlier lines as context.
-  useEffect(() => {
-    if (!aiAvailable || aiInFlight.current) return;
-    const all = chunksRef.current.filter((c) => c.text.trim());
-    if (!all.length) return;
-    if (aiDone.current === null) {
-      aiDone.current = new Set(all.slice(0, -AI_BACKFILL_LINES).map((c) => c.id));
-    }
-    const done = aiDone.current;
-    const firstNew = all.findIndex((c) => !done.has(c.id));
-    if (firstNew === -1) return;
-
-    const window = all.slice(Math.max(0, firstNew - AI_CONTEXT_LINES));
-    const newIds = window.filter((c) => !done.has(c.id)).map((c) => c.id);
-    aiInFlight.current = true;
-    setAiBusy(true);
-
-    void api
-      .aiDetectScripture(
-        window.map((c) => ({ id: c.id, text: lineText(c), isNew: !done.has(c.id) })),
-        { version: bibleVersion, hindiVersion }
-      )
-      .then((result) => {
-        setAiError(result.error ?? null);
-        if (!result.results.length) return;
-        setAiByChunk((prev) => {
-          const next = { ...prev };
-          for (const r of result.results) next[r.lineId] = [...(next[r.lineId] ?? []), r.match];
-          return next;
-        });
-      })
-      .catch((e: unknown) => setAiError(e instanceof Error ? e.message : "AI verse finder failed"))
-      .finally(() => {
-        for (const id of newIds) done.add(id);
-        aiInFlight.current = false;
-        setAiBusy(false);
-        setAiTick((t) => t + 1);
-      });
-  }, [signature, aiAvailable, aiTick, bibleVersion, hindiVersion]);
 
   const byChunk = useMemo(() => {
     const out: Record<string, ScriptureSearchMatch[]> = {};
@@ -183,5 +181,5 @@ export function useLiveVerseDetection(
     return list;
   }, [chunks, byChunk]);
 
-  return { byChunk, found, pendingLocalId, aiBusy, aiAvailable, aiError, noBible };
+  return { byChunk, found, pendingLocalId, aiBusy, aiAvailable, aiError, noBible, connected };
 }

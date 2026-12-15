@@ -209,6 +209,29 @@ def speech_only(audio, vad_fn):
     return np.concatenate(parts)
 
 
+def pause_cut(audio, min_samples: int, pause_seconds: float = 0.35):
+    """Middle of the first pause after min_samples, or None while the speaker is still mid-sentence."""
+    import numpy as np
+
+    frame = int(SAMPLE_RATE * 0.1)
+    n = len(audio) // frame
+    if n < 5:
+        return None
+    rms = np.sqrt(np.mean(np.square(audio[: n * frame].reshape(n, frame)), axis=1))
+    noise, speech = float(np.percentile(rms, 20)), float(np.percentile(rms, 90))
+    if speech < 0.004:
+        return None  # all silence; the caller drops it once the window is full
+    threshold = max(0.003, noise + 0.3 * (speech - noise))
+    need = max(2, int(pause_seconds / 0.1))
+    start = min_samples // frame
+    run = 0
+    for i in range(start, n):
+        run = run + 1 if rms[i] < threshold else 0
+        if run >= need:
+            return (i - run // 2) * frame
+    return None
+
+
 def quietest_cut(audio, search_seconds: float = 3.0) -> int:
     """Index of the quietest 250 ms in the last few seconds, so words are not split."""
     import numpy as np
@@ -230,6 +253,7 @@ def main() -> None:
     parser.add_argument("--device-index", type=int, default=-1)
     parser.add_argument("--window-seconds", type=float, default=10.0)
     parser.add_argument("--overlap-seconds", type=float, default=2.0)
+    parser.add_argument("--min-seconds", type=float, default=4.0, help="Sarvam: earliest a clip is sent at a pause")
     parser.add_argument("--language", default="auto", help="auto | en | hi")
     parser.add_argument("--no-translate", action="store_true", help="skip the English pass for Hindi")
     parser.add_argument("--provider", default="whisper", help="sarvam | whisper")
@@ -253,7 +277,8 @@ def main() -> None:
     if language not in ("auto", "en", "hi"):
         language = "auto"
 
-    window_seconds = min(30.0, max(6.0, args.window_seconds))
+    window_seconds = min(30.0, max(3.0, args.window_seconds))
+    min_seconds = min(window_seconds, max(2.0, args.min_seconds))
     # Sarvam cuts at a pause instead, so no audio is billed twice.
     overlap_seconds = 0.0 if use_sarvam else min(window_seconds / 2, max(0.0, args.overlap_seconds))
 
@@ -303,6 +328,7 @@ def main() -> None:
     audio_q: queue.Queue = queue.Queue()
     device = args.device_index if args.device_index >= 0 else None
     window_samples = int(SAMPLE_RATE * window_seconds)
+    min_samples = int(SAMPLE_RATE * min_seconds)
     overlap_samples = int(SAMPLE_RATE * overlap_seconds)
 
     def callback(indata, _frames, _time_info, status):
@@ -380,16 +406,26 @@ def main() -> None:
                 block = audio_q.get(timeout=0.5)
                 buffer.append(block)
                 total = sum(len(b) for b in buffer)
-                if total < window_samples:
-                    continue
-                audio = np.concatenate(buffer, axis=0).flatten()
-                buffer.clear()
                 if use_sarvam:
-                    cut = quietest_cut(audio)
+                    # Send at the first pause after a few seconds, so lines appear while the pastor speaks.
+                    if total < min_samples:
+                        continue
+                    audio = np.concatenate(buffer, axis=0).flatten()
+                    cut = pause_cut(audio, min_samples)
+                    if cut is None:
+                        if total < window_samples:
+                            continue
+                        cut = quietest_cut(audio)
+                    buffer.clear()
                     if cut < len(audio):
                         buffer.append(audio[cut:].reshape(-1, 1))
                     audio = audio[:cut]
-                elif overlap_samples > 0 and len(audio) > overlap_samples:
+                elif total < window_samples:
+                    continue
+                else:
+                    audio = np.concatenate(buffer, axis=0).flatten()
+                    buffer.clear()
+                if not use_sarvam and overlap_samples > 0 and len(audio) > overlap_samples:
                     buffer.append(audio[-overlap_samples:].reshape(-1, 1))
 
                 voiced = speech_only(audio, vad_fn)
@@ -424,7 +460,7 @@ def main() -> None:
     t.start()
     engine = f"sarvam {args.sarvam_model}/{args.sarvam_mode}" if use_sarvam else f"whisper {args.model}"
     sys.stderr.write(
-        f"server mic window={window_seconds:.0f}s overlap={overlap_seconds:.0f}s engine={engine}"
+        f"server mic clip={min_seconds:.0f}-{window_seconds:.0f}s overlap={overlap_seconds:.0f}s engine={engine}"
         f" language={language}\n"
     )
 

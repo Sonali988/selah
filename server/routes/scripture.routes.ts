@@ -65,6 +65,15 @@ scriptureRouter.post("/ai-detect", async (req, res, next) => {
   }
 });
 
+scriptureRouter.post("/ai-find", async (req, res, next) => {
+  try {
+    const { text, version, hindiVersion } = req.body as { text?: string; version?: string; hindiVersion?: string };
+    res.json(await container.aiScripture.find(String(text ?? ""), { version, hindiVersion }));
+  } catch (e) {
+    next(e);
+  }
+});
+
 scriptureRouter.post("/find", async (req, res, next) => {
   try {
     const { text, version } = req.body as { text: string; version?: string };

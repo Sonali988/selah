@@ -5,11 +5,13 @@ import { HighlightRepository } from "../repositories/highlight.repository";
 import { ReferenceDetectionService } from "./reference-detection.service";
 import { BibleRepository } from "../repositories/bible.repository";
 import { config } from "../config";
-import type { BibleVersionCode } from "../../shared/types";
+import type { BibleVersionCode, TranscriptChunkDto } from "../../shared/types";
 
 export class SermonSessionService {
   private pendingChunks = new Map<string, { text: string; timestamp?: string }[]>();
   private flushTimers = new Map<string, NodeJS.Timeout>();
+  /** Called as soon as a line is saved, before reference bookkeeping, so the live page updates first. */
+  onLine?: (sermonId: string, chunk: TranscriptChunkDto) => void;
 
   constructor(
     private readonly sermons: SermonRepository,
@@ -58,6 +60,7 @@ export class SermonSessionService {
     extra?: { language?: string; translation?: string }
   ) {
     const chunk = await this.transcripts.append(sermonId, text, timestamp ? new Date(timestamp) : undefined, extra);
+    this.onLine?.(sermonId, chunk);
     const spoken = extra?.translation ? `${text}\n${extra.translation}` : text;
     await this.processDetections(sermonId, spoken, bibleVersion);
     return chunk;

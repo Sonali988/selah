@@ -26,6 +26,8 @@ const HI_STOP = new Set([
   "करो", "करना", "किया", "रहा", "रहे", "रही", "लिये", "लिए", "क्योंकि", "जब", "तब", "सब", "कुछ",
   "ओर", "जिस", "जिसे", "क्या", "कोई", "वाला", "वाले", "गया", "गए", "दिया", "सा", "सी", "अब", "आमीन",
   "हाँ", "जी", "तो", "अगर", "लेकिन", "पर", "या",
+  // Sermon framing ("वचन कहता है", "उसने कहा") rather than verse content.
+  "उसने", "उन्होंने", "कहता", "कहते", "कहती", "कहा", "बोला", "बोले", "देखो", "भाइयों", "बहनों",
 ]);
 
 const DEVANAGARI = /[\u0900-\u097F]/;
@@ -48,7 +50,9 @@ function normalize(text: string): string {
     .replace(/for ever/g, "forever")
     .replace(/to-day/g, "today")
     .replace(/to day/g, "today")
-    .replace(/\u093c/g, "");
+    .replace(/\u093c/g, "")
+    // BSI text has zero-width joiners inside conjuncts ("स्‍वरूप"); they would split the word.
+    .replace(/[\u200b-\u200d\ufeff]/g, "");
 }
 
 export function tokenize(text: string): string[] {
@@ -58,6 +62,8 @@ export function tokenize(text: string): string[] {
     if (DEVANAGARI.test(raw)) {
       if (raw.length < 2 || HI_STOP.has(raw)) continue;
       out.push(raw);
+      // स्वरूप / रूप, स्वभाव / भाव: preachers often drop the prefix.
+      if (raw.startsWith("स्व") && raw.length >= 5) out.push(raw.slice(3));
       continue;
     }
     const word = raw.replace(/[^a-z]/g, "");
@@ -144,7 +150,12 @@ export class VerseIndex {
       .map(([i]) => i);
   }
 
-  score(query: string[], queryBigrams: string[], i: number): { score: number; matched: number; bonus: number } {
+  score(
+    query: string[],
+    queryBigrams: string[],
+    i: number,
+    sequence: string[] = query
+  ): { score: number; matched: number; bonus: number } {
     const verseTokens = new Set(this.tokens[i]!);
     let score = 0;
     let matched = 0;
@@ -163,8 +174,25 @@ export class VerseIndex {
     }
     // Every word of a short highlight is in this verse.
     if (query.length >= 2 && matched === query.length) score += 6;
+    // Words said in the verse's own order ("दास … धारण … मनुष्य") are a quote, not a coincidence.
+    const ordered = inOrder(sequence, this.tokens[i]!);
+    if (ordered >= 3) score += 4 * (ordered - 2);
     return { score: score + bonus, matched, bonus };
   }
+}
+
+/** Longest run of query words that appear in the verse in the same order (gaps allowed). */
+function inOrder(query: string[], verse: string[]): number {
+  if (query.length < 3 || verse.length < 3) return 0;
+  let prev = new Array<number>(verse.length + 1).fill(0);
+  for (const q of query.slice(0, 40)) {
+    const cur = new Array<number>(verse.length + 1).fill(0);
+    for (let j = 1; j <= verse.length; j++) {
+      cur[j] = verse[j - 1] === q ? prev[j - 1]! + 1 : Math.max(prev[j]!, cur[j - 1]!);
+    }
+    prev = cur;
+  }
+  return prev[verse.length]!;
 }
 
 export interface ClauseSuggestions {
@@ -205,7 +233,7 @@ function searchPart(index: VerseIndex, text: string, out: Map<string, Hit>) {
   const bigrams: string[] = [];
   for (let i = 1; i < seq.length; i++) bigrams.push(`${seq[i - 1]} ${seq[i]}`);
   for (const i of index.candidates(query)) {
-    const s = index.score(query, bigrams, i);
+    const s = index.score(query, bigrams, i, seq);
     if (s.matched === 0) continue;
     const key = verseKey(index.verses[i]!);
     const prev = out.get(key);

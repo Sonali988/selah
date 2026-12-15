@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ScriptureSearchMatch } from "@shared/types";
 import { Alert, App, Button, Col, Collapse, Input, Row, Select, Space, Tooltip, Typography, Upload } from "antd";
 import { AudioOutlined, UploadOutlined } from "@ant-design/icons";
@@ -15,6 +15,23 @@ import { FindScriptureBar } from "@/components/live/FindScriptureBar";
 import { VersesFoundPanel } from "@/components/live/VersesFoundPanel";
 import { useLiveVerseDetection } from "@/hooks/useLiveVerseDetection";
 
+/**
+ * Spoken references first, then the AI's picks (it recognises paraphrases), then word matches.
+ * A verse found by both keeps the higher confidence.
+ */
+function rankFindResults(local: ScriptureSearchMatch[], ai: ScriptureSearchMatch[]): ScriptureSearchMatch[] {
+  const tier = (m: ScriptureSearchMatch) => (m.matchType === "reference" ? 0 : m.matchType === "ai" ? 1 : 2);
+  const byStart = new Map<string, ScriptureSearchMatch>();
+  for (const m of [...local, ...ai]) {
+    const key = m.reference.split("-")[0]!;
+    const prev = byStart.get(key);
+    if (!prev || tier(m) < tier(prev) || (tier(m) === tier(prev) && m.confidence > prev.confidence)) {
+      byStart.set(key, prev && m.confidence < prev.confidence ? { ...m, confidence: prev.confidence } : m);
+    }
+  }
+  return [...byStart.values()].sort((a, b) => tier(a) - tier(b) || b.confidence - a.confidence).slice(0, 5);
+}
+
 export function LiveSermonPage() {
   const { message } = App.useApp();
   const [params] = useSearchParams();
@@ -25,6 +42,8 @@ export function LiveSermonPage() {
   const [findMatches, setFindMatches] = useState<ScriptureSearchMatch[]>([]);
   const [pinningKey, setPinningKey] = useState<string | null>(null);
   const [searchedText, setSearchedText] = useState("");
+  const [aiFinding, setAiFinding] = useState(false);
+  const searchSeq = useRef(0);
   const [uploading, setUploading] = useState(false);
   const [manualLine, setManualLine] = useState("");
   const bibleVersion = useSettingsStore((s) => s.bibleVersion);
@@ -61,6 +80,7 @@ export function LiveSermonPage() {
     pollLive,
     transcribeRecording,
     addManualTranscript,
+    upsertChunk,
     clearError,
   } = useSermonStore();
 
@@ -84,7 +104,8 @@ export function LiveSermonPage() {
 
   useEffect(() => {
     if (activeSermon?.status !== "LIVE") return;
-    const t = setInterval(() => void pollLive(), 2000);
+    // New lines are pushed by the server; polling only catches up pins, highlights and missed lines.
+    const t = setInterval(() => void pollLive(), 5000);
     return () => clearInterval(t);
   }, [activeSermon?.status, pollLive]);
 
@@ -181,26 +202,38 @@ export function LiveSermonPage() {
     setSelectedText(trimmed);
     setSearchedText(trimmed);
     setFinding(true);
-    try {
-      const result = await api.suggestScripture(trimmed, { version: bibleVersion, hindiVersion, mode: "find" });
-      const byRef = new Map<string, ScriptureSearchMatch>();
-      for (const clause of result.suggestions) {
-        for (const match of clause.matches) {
-          const prev = byRef.get(match.reference);
-          if (!prev || match.confidence > prev.confidence) byRef.set(match.reference, match);
-        }
-      }
-      setFindMatches(
-        [...byRef.values()]
-          .sort((a, b) => Number(b.matchType === "reference") - Number(a.matchType === "reference") || b.confidence - a.confidence)
-          .slice(0, 5)
-      );
-      if (!result.bibleAvailable) message.warning(`No Bible file found for ${bibleVersion} or ${hindiVersion}`);
-    } catch (e) {
-      message.error(e instanceof Error ? e.message : "Could not search that line");
-    } finally {
-      setFinding(false);
-    }
+    setAiFinding(true);
+    setFindMatches([]);
+    const search = ++searchSeq.current;
+    let local: ScriptureSearchMatch[] = [];
+    let ai: ScriptureSearchMatch[] = [];
+    const show = () => {
+      if (search === searchSeq.current) setFindMatches(rankFindResults(local, ai));
+    };
+
+    // Word matching answers instantly; the AI's pick moves to the top a second or two later.
+    const localSearch = api
+      .suggestScripture(trimmed, { version: bibleVersion, hindiVersion, mode: "find" })
+      .then((result) => {
+        local = result.suggestions.flatMap((c) => c.matches);
+        show();
+        if (!result.bibleAvailable) message.warning(`No Bible file found for ${bibleVersion} or ${hindiVersion}`);
+      })
+      .catch((e: unknown) => message.error(e instanceof Error ? e.message : "Could not search that line"))
+      .finally(() => {
+        if (search === searchSeq.current) setFinding(false);
+      });
+    const aiSearch = api
+      .aiFindScripture(trimmed, { version: bibleVersion, hindiVersion })
+      .then((result) => {
+        ai = result.results;
+        show();
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (search === searchSeq.current) setAiFinding(false);
+      });
+    await Promise.all([localSearch, aiSearch]);
   };
 
   const micDisabledReason = !selectedId
@@ -218,7 +251,7 @@ export function LiveSermonPage() {
 
   const roomListening = browserRoomListening;
   const pinnedKeys = references.map((r) => `${r.version}|${r.reference}`);
-  const verses = useLiveVerseDetection(transcript, bibleVersion, hindiVersion);
+  const verses = useLiveVerseDetection(activeSermon?.id, transcript, bibleVersion, hindiVersion, upsertChunk);
 
   return (
     <div style={{ padding: 8 }}>
@@ -409,6 +442,7 @@ export function LiveSermonPage() {
               pinnedKeys={pinnedKeys}
               pinningKey={pinningKey}
               loading={finding}
+              aiLoading={aiFinding}
               onSelect={setSelectedText}
               onFind={(text) => void searchPhrase(text)}
               onPin={onPin}

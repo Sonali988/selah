@@ -16,11 +16,17 @@ export class MicChunkCapture {
   private active = false;
   private frames = 0;
   private voicedFrames = 0;
+  private quietRun = 0;
+  private clipStartedAt = 0;
+  /** When set, a clip ends at the first pause after this many ms instead of at the full length. */
+  private pauseAfterMs: number | null = null;
 
   async start(
     onChunk: (file: File, info: ChunkInfo) => void | Promise<void>,
-    chunkMs = ROOM_MIC_CHUNK_MS
+    chunkMs = ROOM_MIC_CHUNK_MS,
+    options: { pauseAfterMs?: number } = {}
   ): Promise<void> {
+    this.pauseAfterMs = options.pauseAfterMs ?? null;
     this.stop();
 
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -52,6 +58,8 @@ export class MicChunkCapture {
       const parts: Blob[] = [];
       this.frames = 0;
       this.voicedFrames = 0;
+      this.quietRun = 0;
+      this.clipStartedAt = Date.now();
 
       recorder.ondataavailable = (event) => {
         if (event.data.size) parts.push(event.data);
@@ -91,7 +99,24 @@ export class MicChunkCapture {
         // Track room noise slowly so a fan or AC does not count as speech.
         noiseFloor = rms < noiseFloor ? rms : noiseFloor * 0.995 + rms * 0.005;
         this.frames += 1;
-        if (rms > Math.max(0.01, noiseFloor * 2.5)) this.voicedFrames += 1;
+        if (rms > Math.max(0.01, noiseFloor * 2.5)) {
+          this.voicedFrames += 1;
+          this.quietRun = 0;
+        } else {
+          this.quietRun += 1;
+        }
+        // End the clip at a breath (≥ 0.4 s quiet) once it is long enough, so lines arrive sooner.
+        const recorder = this.recorder;
+        if (
+          this.pauseAfterMs != null &&
+          recorder?.state === "recording" &&
+          this.voicedFrames > 0 &&
+          this.quietRun >= 4 &&
+          Date.now() - this.clipStartedAt >= this.pauseAfterMs
+        ) {
+          if (this.clipTimer) clearTimeout(this.clipTimer);
+          recorder.stop();
+        }
       }, 100);
     } catch {
       this.audioContext = null;

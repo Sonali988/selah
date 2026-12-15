@@ -70,6 +70,18 @@ sermonsRouter.post("/:id/archive", async (req, res, next) => {
   }
 });
 
+/** Server-sent events: each new line with its verses, then AI verses as they arrive. */
+sermonsRouter.get("/:id/live-events", (req, res) => {
+  container.liveVerses.subscribe(req.params.id!, res, {
+    version: req.query.version ? String(req.query.version) : undefined,
+    hindiVersion: req.query.hindiVersion ? String(req.query.hindiVersion) : undefined,
+  });
+});
+
+sermonsRouter.get("/:id/live-verses", (req, res) => {
+  res.json(container.liveVerses.snapshot(req.params.id!));
+});
+
 sermonsRouter.get("/:id/transcript", async (req, res, next) => {
   try {
     const chunks = await container.transcripts.listBySermon(req.params.id!);
